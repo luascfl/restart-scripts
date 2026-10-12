@@ -98,7 +98,7 @@ list_services() {
         fallback_list_services_from_dir
     fi
     echo
-    echo "Use 'on finance', 'off mega', etc., passando o trecho após 'rclone-'."
+    echo "Use 'enable finance', 'disable mega', etc., passando o trecho após 'rclone-'."
 }
 
 extract_remote_from_service() {
@@ -159,154 +159,148 @@ warn_remote_429_if_present() {
     rm -f "$probe_log"
 }
 
-start_rclone() {
+unit_on() {
+    user_systemctl is-enabled --quiet "$1" 2>/dev/null && user_systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+unit_any() {
+    user_systemctl is-enabled --quiet "$1" 2>/dev/null || user_systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+enable_rclone() {
     local filters=("$@")
-    echo -e "${GREEN}Habilitando e iniciando serviços systemd do rclone...${NC}"
-    
-    # Obtém a lista dinâmica de serviços
-    SERVICES=$(resolve_services "files" "${filters[@]}")
-    
-    if [ -z "$SERVICES" ]; then
+    local services="" service="" changed=0
+
+    services=$(resolve_services "files" "${filters[@]}")
+    if [ -z "$services" ]; then
         echo -e "${YELLOW}Nenhum serviço rclone encontrado.${NC}"
         return 1
     fi
-    
-    for SERVICE in $SERVICES;
-    do
-        echo "Iniciando $SERVICE..."
-        user_systemctl enable "$SERVICE" --now
-        warn_remote_429_if_present "$SERVICE"
+
+    for service in $services; do
+        if unit_on "$service"; then
+            echo "ja ok: $service"
+        else
+            user_systemctl enable "$service" --now
+            echo "aplicado: $service habilitado e ativo"
+            changed=1
+            warn_remote_429_if_present "$service"
+        fi
     done
-    
-    echo -e "${GREEN}Concluído. Verificando status...${NC}"
-    sleep 2
+
+    if [ "$changed" -eq 1 ]; then
+        sleep 2
+    fi
     status "${filters[@]}"
 }
 
-stop_rclone() {
+disable_rclone() {
     local filters=("$@")
-    echo -e "${RED}Parando e desabilitando serviços systemd do rclone...${NC}"
-    
-    # Com filtros, resolve por unit files para permitir stop/restart de serviços inativos.
+    local services="" service=""
+
+    # Com filtros, resolve por unit files para permitir parar serviços inativos.
     if [ "${#filters[@]}" -eq 0 ]; then
-        SERVICES=$(resolve_services "units")
+        services=$(resolve_services "units")
     else
-        SERVICES=$(resolve_services "files" "${filters[@]}")
+        services=$(resolve_services "files" "${filters[@]}")
     fi
-    if [ -n "$SERVICES" ]; then
-        for SERVICE in $SERVICES;
-        do
-            echo "Parando $SERVICE..."
-            user_systemctl stop "$SERVICE"
-            user_systemctl disable "$SERVICE" 2>/dev/null
+
+    if [ -n "$services" ]; then
+        for service in $services; do
+            if unit_any "$service"; then
+                user_systemctl stop "$service"
+                user_systemctl disable "$service" 2>/dev/null
+                echo "removido: $service parado e desabilitado"
+            else
+                echo "ja desabilitado: $service"
+            fi
         done
     else
-        echo "Nenhum serviço rclone encontrado."
+        echo "ja desabilitado: nenhum serviço rclone encontrado"
     fi
 
     if [ "${#filters[@]}" -eq 0 ]; then
         # Varredura de segurança para processos órfãos (caso algum tenha sido rodado manualmente fora do systemd)
-        if pgrep -f "rclone mount" > /dev/null;
-        then
+        if pgrep -f "rclone mount" > /dev/null; then
             echo -e "${YELLOW}Processos rclone ainda detectados (fora do systemd?). Forçando limpeza...${NC}"
             pkill -f "rclone mount"
             sleep 1
-            if pgrep -f "rclone mount" > /dev/null;
-            then
-                 pkill -9 -f "rclone mount"
+            if pgrep -f "rclone mount" > /dev/null; then
+                pkill -9 -f "rclone mount"
             fi
         fi
-        
+
         # Limpar montagens órfãs (FUSE às vezes deixa o mountpoint preso)
-        echo "Verificando pontos de montagem órfãos..."
-        mount | grep rclone | awk '{print $3}' | while read -r MOUNTPOINT;
-        do
-            echo "Desmontando forçado: $MOUNTPOINT"
+        mount | grep rclone | awk '{print $3}' | while read -r MOUNTPOINT; do
+            echo "removido: montagem órfã $MOUNTPOINT"
             fusermount -u "$MOUNTPOINT" 2>/dev/null || sudo umount -l "$MOUNTPOINT" 2>/dev/null
         done
-
-        echo -e "${GREEN}Todos os serviços e processos rclone foram encerrados.${NC}"
-    else
-        echo -e "${GREEN}Serviços selecionados encerrados.${NC}"
     fi
 }
 
 status() {
     local filters=("$@")
+    local services="" service="" fail=0
     echo -e "${YELLOW}--- Serviços Systemd (User) ---${NC}"
-    if [ "${#filters[@]}" -eq 0 ]; then
-        user_systemctl list-units --all --no-pager 'rclone-*.service'
+    services=$(resolve_services "files" "${filters[@]}")
+    if [ -n "$services" ]; then
+        for service in $services; do
+            if unit_on "$service"; then
+                echo -e "${GREEN}[ok]${NC} $service habilitado e ativo"
+            else
+                echo -e "${RED}[faltando]${NC} $service: desabilitado ou inativo"
+                fail=1
+            fi
+        done
     else
-        local services=""
-        services=$(resolve_services "files" "${filters[@]}")
-        if [ -n "$services" ]; then
-            for SERVICE in $services;
-            do
-                local active_label="Inativo"
-                local enabled_label=""
-                if user_systemctl is-active --quiet "$SERVICE"; then
-                    active_label="Ativo"
-                fi
-                enabled_label=$(user_systemctl is-enabled "$SERVICE" 2>/dev/null || true)
-                if [ -z "$enabled_label" ]; then
-                    enabled_label="Desconhecido"
-                else
-                    enabled_label="$(echo "$enabled_label" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}')"
-                fi
-                printf "%-40s %s / %s\n" "$SERVICE" "$active_label" "$enabled_label"
-            done
-        else
-            echo "Nenhum serviço rclone encontrado."
-        fi
+        echo "Nenhum serviço rclone encontrado."
+        fail=1
     fi
-    
+
     echo -e "\n${YELLOW}--- Processos Rodando ---${NC}"
-    if pgrep -a rclone;
-    then
-        :
-    else
+    if ! pgrep -a rclone; then
         echo "Nenhum processo rclone."
     fi
+    return "$fail"
+}
+
+usage() {
+    echo "Uso: $0 {enable|disable|restart|status|list} [servico...]"
+    echo "  enable:  Habilita e inicia, só no que faltar, todos os serviços ou os informados"
+    echo "  disable: Para e desabilita, só no que estiver ligado, todos os serviços ou os informados"
+    echo "  restart: Desabilita e habilita novamente os serviços informados"
+    echo "  status:  Mostra o estado de todos ou dos serviços informados (sai com 1 se algum estiver desligado)"
+    echo "  list:    Lista os unit files com o nome usado após 'rclone-'"
 }
 
 # Menu Principal
-case "$1" in
-    start|on|enable)
+case "${1:-help}" in
+    enable)
         shift
-        start_rclone "$@"
+        enable_rclone "$@"
         ;;
-    activate)
+    disable)
         shift
-        start_rclone "$@"
-        ;;
-    stop|off|disable)
-        shift
-        stop_rclone "$@"
-        ;;
-    deactivate)
-        shift
-        stop_rclone "$@"
+        disable_rclone "$@"
         ;;
     restart)
         shift
-        stop_rclone "$@"
+        disable_rclone "$@"
         sleep 2
-        start_rclone "$@"
+        enable_rclone "$@"
         ;;
     status)
         shift
         status "$@"
         ;;
-    list|ls)
+    list)
         list_services
         ;;
+    help|-h|--help)
+        usage
+        ;;
     *)
-        echo "Uso: $0 {on|off|restart|status|list|activate|deactivate} [servico...]"
-        echo "  on/activate: Habilita e inicia todos os serviços ou os informados"
-        echo "  off/deactivate: Para e desabilita todos os serviços ou os informados"
-        echo "  restart: Para e inicia novamente os serviços informados"
-        echo "  status: Mostra status de todos ou serviços específicos"
-        echo "  list: Lista os unit files com o nome usado após 'rclone-'"
-        exit 1
+        usage >&2
+        exit 2
         ;;
 esac

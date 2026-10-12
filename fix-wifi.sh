@@ -3,10 +3,25 @@ set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(readlink -f "$0")"
+
+# Prefixo para testes em sandbox: todos os caminhos de sistema ficam sob ele.
+ROOT="${FIXWIFI_ROOT:-}"
 SELFHEAL_SERVICE_NAME="fix-wifi-selfheal.service"
-SELFHEAL_SERVICE_PATH="/etc/systemd/system/${SELFHEAL_SERVICE_NAME}"
-INSTALLED_SCRIPT_PATH="/usr/local/sbin/fix-wifi"
+SELFHEAL_SERVICE_PATH="$ROOT/etc/systemd/system/${SELFHEAL_SERVICE_NAME}"
+INSTALLED_SCRIPT_REAL="/usr/local/sbin/fix-wifi"
+INSTALLED_SCRIPT_PATH="$ROOT$INSTALLED_SCRIPT_REAL"
+UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/70-wifi-name.rules"
+NM_APPLET_AUTOSTART="$ROOT/etc/xdg/autostart/nm-applet.desktop"
+NM_CONF_FILE="$ROOT/etc/NetworkManager/NetworkManager.conf"
+NM_CONF_DIR="$ROOT/etc/NetworkManager/conf.d"
+LEGACY_BOOT_SERVICE="$ROOT/etc/systemd/system/fix-wifi-boot.service"
+LEGACY_WAIT_IWD="$ROOT/etc/systemd/system/NetworkManager.service.d/wait-iwd.conf"
+SYS_NET="$ROOT/sys/class/net"
+WIFI_MAC="5c:cd:5b:8c:c8:c8"   # MAC fixo da placa Intel AC 9462
 APT_UPDATED=0
+CHANGES=0
+STATUS_FAIL=0
+PACKAGES=("nmcli network-manager" "rfkill rfkill" "iw iw" "dhcpcd dhcpcd")
 
 log() {
   printf '[fix-wifi] %s\n' "$*"
@@ -21,14 +36,25 @@ die() {
   exit 1
 }
 
+applied() { log "aplicado: $*"; CHANGES=$((CHANGES + 1)); }
+# Mudança que não exige reiniciar a stack Wi-Fi (só o que roda no próximo boot).
+applied_quiet() { log "aplicado: $*"; }
+already() { log "ja ok: $*"; }
+removed() { log "removido: $*"; CHANGES=$((CHANGES + 1)); }
+already_off() { log "ja desabilitado: $*"; }
+
 usage() {
   cat <<EOF
 Uso:
-  $SCRIPT_NAME                 bootstrap completo e correção permanente
-  $SCRIPT_NAME --fix           igual ao padrão
-  $SCRIPT_NAME --self-heal     só auto recuperação da stack de rede
-  $SCRIPT_NAME --status        mostra status atual sem alterar nada
-  $SCRIPT_NAME --help          mostra esta ajuda
+  $SCRIPT_NAME status      confere cada componente e mostra detalhes de rede (somente leitura)
+  $SCRIPT_NAME enable      instala e habilita o que faltar; só reinicia a stack de rede se algo mudou
+                           ou se a conexão Wi-Fi não estiver saudável
+  $SCRIPT_NAME disable     remove a auto recuperação, a regra udev e restaura o nm-applet do sistema
+                           (NetworkManager e iwd continuam ativos, pacotes são mantidos)
+  $SCRIPT_NAME self-heal   reparo: reinicia a stack de rede agora (é o que o serviço de boot executa)
+  $SCRIPT_NAME help        mostra esta ajuda
+
+Sobrescrita para teste: FIXWIFI_ROOT (prefixo dos caminhos de sistema).
 EOF
 }
 
@@ -37,7 +63,7 @@ has_cmd() {
 }
 
 root_cmd() {
-  if [[ $EUID -eq 0 ]]; then
+  if [[ $EUID -eq 0 || -n "$ROOT" ]]; then
     "$@"
     return
   fi
@@ -48,28 +74,6 @@ root_cmd() {
   fi
 
   die "este passo precisa de root e sudo não está disponível"
-}
-
-run_as_user() {
-  local target_user="$1"
-  shift
-
-  if [[ "$(id -un)" == "$target_user" ]]; then
-    "$@"
-    return
-  fi
-
-  if has_cmd sudo; then
-    sudo -u "$target_user" "$@"
-    return
-  fi
-
-  if has_cmd runuser; then
-    runuser -u "$target_user" -- "$@"
-    return
-  fi
-
-  die "não consegui executar comando como usuário $target_user"
 }
 
 ensure_apt_updated_once() {
@@ -87,6 +91,7 @@ install_package_if_missing() {
   local package_name="$2"
 
   if has_cmd "$cmd_name"; then
+    already "pacote $package_name ($cmd_name)"
     return
   fi
 
@@ -97,17 +102,33 @@ install_package_if_missing() {
   root_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y "$package_name"
 
   has_cmd "$cmd_name" || die "instalação de '$package_name' não disponibilizou '$cmd_name'"
+  applied "pacote $package_name"
 }
 
 detect_wifi_iface() {
   local iface
 
+  # 1. Procura pelo MAC fixo da placa (mais confiável)
+  if [[ -n "${WIFI_MAC:-}" ]]; then
+    for dev in "$SYS_NET"/*/address; do
+      local addr
+      addr="$(cat "$dev" 2>/dev/null || true)"
+      if [[ "$addr" == "$WIFI_MAC" ]]; then
+        iface="$(basename "$(dirname "$dev")")"
+        printf '%s\n' "$iface"
+        return 0
+      fi
+    done
+  fi
+
+  # 2. nmcli
   iface="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi" {print $1; exit}')"
   if [[ -n "$iface" ]]; then
     printf '%s\n' "$iface"
     return 0
   fi
 
+  # 3. iw
   if has_cmd iw; then
     iface="$(iw dev | awk '$1=="Interface" {print $2; exit}')"
     if [[ -n "$iface" ]]; then
@@ -116,7 +137,8 @@ detect_wifi_iface() {
     fi
   fi
 
-  iface="$(ls /sys/class/net/ | grep -E '^wl' | head -1)"
+  # 4. sysfs
+  iface="$(ls "$SYS_NET"/ | grep -E '^wl' | head -1)"
   if [[ -n "$iface" ]]; then
     printf '%s\n' "$iface"
     return 0
@@ -139,128 +161,49 @@ detect_target_user() {
   awk -F: '$3>=1000 && $1!="nobody" {print $1; exit}' /etc/passwd
 }
 
-show_status() {
-  local iface
+reload_wifi_module() {
+  log "Recarregando módulo do Wi-Fi (iwlmvm/iwlwifi)"
 
-  iface="$(detect_wifi_iface || true)"
+  # Para iwd antes para liberar o módulo
+  root_cmd systemctl stop iwd.service || true
+  sleep 2
 
-  log "Status do NetworkManager"
-  systemctl is-enabled NetworkManager || true
-  systemctl is-active NetworkManager || true
+  # Descarrega
+  root_cmd modprobe -r iwlmvm 2>/dev/null || root_cmd rmmod -f iwlmvm 2>/dev/null || true
+  root_cmd modprobe -r iwlwifi 2>/dev/null || root_cmd rmmod -f iwlwifi 2>/dev/null || true
+  sleep 2
 
-  log "Status do iwd"
-  systemctl is-enabled iwd || true
-  systemctl is-active iwd || true
+  # Recarrega
+  root_cmd modprobe iwlwifi
+  sleep 2
+  root_cmd modprobe iwlmvm
+  sleep 3
 
-  log "Status do serviço de auto recuperação"
-  systemctl is-enabled "$SELFHEAL_SERVICE_NAME" || true
-  systemctl is-active "$SELFHEAL_SERVICE_NAME" || true
-
-  log "Status geral de rede"
-  nmcli general status || true
-  nmcli device status || true
-
-  if [[ -n "$iface" ]]; then
-    log "Detalhes da interface Wi-Fi: $iface"
-    nmcli -f GENERAL.DEVICE,GENERAL.STATE,IP4.ADDRESS,IP4.GATEWAY device show "$iface" || true
-  else
-    warn "Nenhuma interface Wi-Fi detectada"
-  fi
-}
-
-remove_wifi_backend_iwd_from_file() {
-  local file_path="$1"
-
-  if ! root_cmd test -f "$file_path"; then
-    return
-  fi
-
-  if root_cmd grep -q '^[[:space:]]*wifi\.backend=iwd[[:space:]]*$' "$file_path"; then
-    log "Removendo wifi.backend=iwd de $file_path"
-    root_cmd sed -i '/^[[:space:]]*wifi\.backend=iwd[[:space:]]*$/d' "$file_path"
-  fi
-}
-
-fix_tray_duplicates() {
-  # Desabilita nm-applet do sistema — Lubuntu usa nm-tray nativamente
-  if [[ -f /etc/xdg/autostart/nm-applet.desktop ]]; then
-    log "Desabilitando nm-applet duplicado do sistema"
-    root_cmd mv /etc/xdg/autostart/nm-applet.desktop \
-                /etc/xdg/autostart/nm-applet.desktop.bak || true
-  fi
-
-  # Remove autostart do tray criado por versões anteriores do script
-  local target_user
-  target_user="$(detect_target_user || true)"
-  if [[ -n "$target_user" ]]; then
-    local user_home
-    user_home="$(getent passwd "$target_user" | cut -d: -f6)"
-    local autostart_file="$user_home/.config/autostart/fix-wifi-networkmanager-tray.desktop"
-    if [[ -f "$autostart_file" ]]; then
-      log "Removendo autostart legado do tray"
-      rm -f "$autostart_file"
+  # Aguarda interface aparecer (pode ser wlan0 ou wlan1)
+  local attempts=0
+  local iface=""
+  while [[ -z "$iface" ]]; do
+    iface="$(detect_wifi_iface || true)"
+    if [[ -n "$iface" ]]; then
+      break
     fi
-  fi
+    sleep 1
+    attempts=$((attempts + 1))
+    if [[ $attempts -ge 15 ]]; then
+      die "interface Wi-Fi não apareceu após recarregar módulo"
+    fi
+  done
 
-  # Mata instâncias duplicadas na sessão atual
-  pkill -x nm-applet || true
+  log "Interface Wi-Fi detectada após reload: $iface"
 }
 
-cleanup_old_fix_and_conflicts() {
-  local changed=0
-  local conf_file
+is_iface_dormant_or_disconnected() {
+  local iface="$1"
+  local state
 
-  if root_cmd test -f /etc/systemd/system/fix-wifi-boot.service; then
-    log "Removendo serviço legado fix-wifi-boot.service"
-    root_cmd systemctl disable --now fix-wifi-boot.service || true
-    root_cmd rm -f /etc/systemd/system/fix-wifi-boot.service
-    changed=1
-  fi
-
-  if root_cmd test -f /etc/systemd/system/NetworkManager.service.d/wait-iwd.conf; then
-    log "Removendo override legado wait-iwd.conf"
-    root_cmd rm -f /etc/systemd/system/NetworkManager.service.d/wait-iwd.conf
-    changed=1
-  fi
-
-  remove_wifi_backend_iwd_from_file /etc/NetworkManager/NetworkManager.conf
-
-  if root_cmd test -d /etc/NetworkManager/conf.d; then
-    while IFS= read -r conf_file; do
-      remove_wifi_backend_iwd_from_file "$conf_file"
-    done < <(root_cmd find /etc/NetworkManager/conf.d -maxdepth 1 -type f -name '*.conf' -print)
-  fi
-
-  # Garante que iwd está ativo — necessário para o driver iwlwifi neste kernel
-  log "Garantindo que iwd está ativo como backend de Wi-Fi"
-  root_cmd systemctl enable iwd.service || true
-  root_cmd systemctl start iwd.service || true
-
-  if [[ "$changed" -eq 1 ]]; then
-    root_cmd systemctl daemon-reload
-  fi
-}
-
-ensure_selfheal_service() {
-  root_cmd install -m 0755 "$SCRIPT_PATH" "$INSTALLED_SCRIPT_PATH"
-
-  root_cmd tee "$SELFHEAL_SERVICE_PATH" > /dev/null <<EOF
-[Unit]
-Description=Auto recuperação do Wi-Fi e indicador do NetworkManager
-After=iwd.service NetworkManager.service
-Wants=iwd.service NetworkManager.service
-
-[Service]
-Type=oneshot
-ExecStartPre=/bin/bash -c 'until iwctl station wlan0 show 2>/dev/null | grep -q "connected"; do sleep 2; done'
-ExecStart=${INSTALLED_SCRIPT_PATH} --self-heal
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  root_cmd systemctl daemon-reload
-  root_cmd systemctl enable "$SELFHEAL_SERVICE_NAME" >/dev/null
+  state="$(cat "$SYS_NET"/"$iface"/operstate 2>/dev/null || true)"
+  # dormant = associado mas sem IP / não autenticado; down = sem link
+  [[ "$state" == "dormant" || "$state" == "down" || "$state" == "unknown" ]]
 }
 
 restart_wifi_stack() {
@@ -269,11 +212,21 @@ restart_wifi_stack() {
   log "Desbloqueando rádio Wi-Fi"
   root_cmd rfkill unblock wifi || true
 
+  # Se a interface está dormant/desconectada, tenta reload do módulo
+  if is_iface_dormant_or_disconnected "$iface"; then
+    warn "Interface $iface em estado problemático — recarregando módulo"
+    reload_wifi_module
+    # Reatualiza o nome da interface (pode ter mudado após reload)
+    iface="$(detect_wifi_iface || true)"
+    [[ -n "$iface" ]] || die "nenhuma interface Wi-Fi após reload do módulo"
+    log "Interface após reload: $iface"
+  fi
+
   log "Reiniciando iwd"
   root_cmd systemctl restart iwd.service
   sleep 5
 
-  log "Aguardando iwd conectar..."
+  log "Aguardando iwd conectar em $iface..."
   local attempts=0
   while ! iwctl station "$iface" show 2>/dev/null | grep -q "connected"; do
     sleep 2
@@ -293,8 +246,27 @@ restart_wifi_stack() {
   root_cmd systemctl restart NetworkManager
   sleep 5
 
+  # Reatualiza iface após iwd subir — pode ter mudado de wlan1 para wlan0
+  local active_iface
+  active_iface="$(detect_wifi_iface || true)"
+  [[ -n "$active_iface" ]] && iface="$active_iface"
+
   nmcli radio wifi on || true
   nmcli device set "$iface" managed yes || true
+
+  if [[ -n "${DISPLAY:-}" ]] && has_cmd nm-tray; then
+    log "Reiniciando nm-tray"
+    pkill -x nm-tray || true
+    local tray_attempt
+    for tray_attempt in {1..5}; do
+      if pgrep -x nm-tray >/dev/null 2>&1; then
+        log "nm-tray reiniciado pela sessão"
+        return
+      fi
+      sleep 1
+    done
+    nohup nm-tray >/dev/null 2>&1 &
+  fi
 }
 
 report_result() {
@@ -316,30 +288,308 @@ report_result() {
   fi
 }
 
-bootstrap_full_fix() {
+
+unit_on() {
+  systemctl is-enabled --quiet "$1" 2>/dev/null && systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+unit_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+
+# Instala origem em destino com modo, via root, só quando o conteúdo difere.
+gen_udev_rule() {
+  printf 'SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="%s", NAME="wlan0"\n' "$WIFI_MAC"
+}
+
+gen_selfheal_unit() {
+  cat <<EOF
+[Unit]
+Description=Auto recuperação do Wi-Fi e indicador do NetworkManager
+After=iwd.service NetworkManager.service
+Wants=iwd.service NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=${INSTALLED_SCRIPT_REAL} self-heal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+install_generated() { # gerador destino modo
+  local tmp
+  tmp="$(mktemp)"
+  "$1" > "$tmp"
+  root_cmd install -D -m "$3" "$tmp" "$2"
+  rm -f "$tmp"
+}
+
+udev_rule_ok() { [[ -f "$UDEV_RULE_FILE" ]] && grep -q "$WIFI_MAC" "$UDEV_RULE_FILE" 2>/dev/null; }
+selfheal_unit_ok() { [[ -f "$SELFHEAL_SERVICE_PATH" ]] && gen_selfheal_unit | cmp -s - "$SELFHEAL_SERVICE_PATH"; }
+selfheal_script_ok() { [[ -x "$INSTALLED_SCRIPT_PATH" ]] && cmp -s "$SCRIPT_PATH" "$INSTALLED_SCRIPT_PATH"; }
+
+wifi_healthy() { # iface → conectado e com IPv4
+  local iface="$1" state ip4
+  state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v iface="$iface" '$1==iface {print $2; exit}')"
+  ip4="$(nmcli -g IP4.ADDRESS device show "$iface" 2>/dev/null | awk 'NF {print; exit}')"
+  [[ "$state" == connected && -n "$ip4" ]]
+}
+
+ensure_udev_mac_rule() {
+  if [[ -z "${WIFI_MAC:-}" ]]; then
+    warn "WIFI_MAC não definido, pulando regra udev"
+    return
+  fi
+
+  if udev_rule_ok; then
+    already "regra udev ($UDEV_RULE_FILE)"
+    return
+  fi
+
+  install_generated gen_udev_rule "$UDEV_RULE_FILE" 0644
+  root_cmd udevadm control --reload-rules || true
+  applied "regra udev para fixar o nome da interface Wi-Fi como wlan0"
+}
+
+remove_wifi_backend_iwd_from_file() {
+  local file_path="$1"
+
+  [[ -f "$file_path" ]] || return
+
+  if grep -q '^[[:space:]]*wifi\.backend=iwd[[:space:]]*$' "$file_path"; then
+    root_cmd sed -i '/^[[:space:]]*wifi\.backend=iwd[[:space:]]*$/d' "$file_path"
+    removed "wifi.backend=iwd de $file_path"
+  fi
+}
+
+fix_tray_duplicates() {
+  if [[ -f "$NM_APPLET_AUTOSTART" ]]; then
+    root_cmd mv "$NM_APPLET_AUTOSTART" "$NM_APPLET_AUTOSTART.bak" || true
+    pkill -x nm-applet || true
+    applied "nm-applet duplicado do sistema desabilitado"
+  else
+    already "nm-applet duplicado do sistema desabilitado"
+  fi
+
+  local target_user user_home autostart_file
+  target_user="$(detect_target_user || true)"
+  if [[ -n "$target_user" ]]; then
+    user_home="$(getent passwd "$target_user" | cut -d: -f6)"
+    autostart_file="$user_home/.config/autostart/fix-wifi-networkmanager-tray.desktop"
+    if [[ -f "$autostart_file" ]]; then
+      rm -f "$autostart_file"
+      removed "autostart legado do tray"
+    fi
+  fi
+}
+
+cleanup_old_fix_and_conflicts() {
+  local changed=0
+  local conf_file
+
+  if [[ -f "$LEGACY_BOOT_SERVICE" ]]; then
+    root_cmd systemctl disable --now fix-wifi-boot.service || true
+    root_cmd rm -f "$LEGACY_BOOT_SERVICE"
+    removed "serviço legado fix-wifi-boot.service"
+    changed=1
+  fi
+
+  if [[ -f "$LEGACY_WAIT_IWD" ]]; then
+    root_cmd rm -f "$LEGACY_WAIT_IWD"
+    removed "override legado wait-iwd.conf"
+    changed=1
+  fi
+
+  remove_wifi_backend_iwd_from_file "$NM_CONF_FILE"
+
+  if [[ -d "$NM_CONF_DIR" ]]; then
+    while IFS= read -r conf_file; do
+      remove_wifi_backend_iwd_from_file "$conf_file"
+    done < <(find "$NM_CONF_DIR" -maxdepth 1 -type f -name '*.conf' -print)
+  fi
+
+  if unit_on iwd.service; then
+    already "iwd habilitado e ativo como backend de Wi-Fi"
+  else
+    root_cmd systemctl enable iwd.service || true
+    root_cmd systemctl start iwd.service || true
+    applied "iwd habilitado e ativo como backend de Wi-Fi"
+  fi
+
+  if [[ "$changed" -eq 1 ]]; then
+    root_cmd systemctl daemon-reload
+  fi
+}
+
+ensure_selfheal_service() {
+  local unit_changed=0
+
+  if selfheal_script_ok; then
+    already "script instalado ($INSTALLED_SCRIPT_PATH)"
+  else
+    root_cmd install -D -m 0755 "$SCRIPT_PATH" "$INSTALLED_SCRIPT_PATH"
+    applied_quiet "script instalado ($INSTALLED_SCRIPT_PATH)"
+  fi
+
+  if selfheal_unit_ok; then
+    already "serviço de auto recuperação ($SELFHEAL_SERVICE_PATH)"
+  else
+    install_generated gen_selfheal_unit "$SELFHEAL_SERVICE_PATH" 0644
+    applied_quiet "serviço de auto recuperação ($SELFHEAL_SERVICE_PATH)"
+    unit_changed=1
+  fi
+  [[ "$unit_changed" -eq 0 ]] || root_cmd systemctl daemon-reload
+
+  if unit_enabled "$SELFHEAL_SERVICE_NAME"; then
+    already "$SELFHEAL_SERVICE_NAME habilitado"
+  else
+    root_cmd systemctl enable "$SELFHEAL_SERVICE_NAME" >/dev/null
+    applied_quiet "$SELFHEAL_SERVICE_NAME habilitado"
+  fi
+}
+
+ensure_networkmanager_enabled() {
+  if unit_enabled NetworkManager; then
+    already "NetworkManager habilitado"
+  else
+    root_cmd systemctl enable NetworkManager >/dev/null
+    applied_quiet "NetworkManager habilitado"
+  fi
+}
+
+do_enable() {
   local iface
 
-  install_package_if_missing nmcli network-manager
-  install_package_if_missing rfkill rfkill
-  install_package_if_missing iw iw
-  install_package_if_missing dhcpcd dhcpcd
+  for entry in "${PACKAGES[@]}"; do
+    install_package_if_missing ${entry}
+  done
 
+  ensure_udev_mac_rule
   fix_tray_duplicates
   cleanup_old_fix_and_conflicts
   ensure_selfheal_service
+  ensure_networkmanager_enabled
 
   iface="$(detect_wifi_iface || true)"
   [[ -n "$iface" ]] || die "nenhuma interface Wi-Fi detectada"
 
+  if [[ "$CHANGES" -eq 0 ]] && wifi_healthy "$iface"; then
+    already "stack Wi-Fi saudável em $iface (nenhum reinício necessário)"
+    return
+  fi
+
   restart_wifi_stack "$iface"
+
+  # Reatualiza iface pois pode ter mudado após reload do módulo
+  iface="$(detect_wifi_iface || true)"
+  [[ -n "$iface" ]] || die "nenhuma interface Wi-Fi detectada após restart"
+
   report_result "$iface"
+}
+
+do_disable() {
+  local daemon_reload=0
+
+  if unit_enabled "$SELFHEAL_SERVICE_NAME" || unit_active "$SELFHEAL_SERVICE_NAME"; then
+    root_cmd systemctl disable --now "$SELFHEAL_SERVICE_NAME" >/dev/null 2>&1 || true
+    removed "$SELFHEAL_SERVICE_NAME desabilitado"
+  else
+    already_off "$SELFHEAL_SERVICE_NAME"
+  fi
+
+  if [[ -e "$SELFHEAL_SERVICE_PATH" ]]; then
+    root_cmd rm -f "$SELFHEAL_SERVICE_PATH"
+    removed "unit $SELFHEAL_SERVICE_PATH"
+    daemon_reload=1
+  else
+    already_off "unit do serviço de auto recuperação"
+  fi
+
+  if [[ -e "$INSTALLED_SCRIPT_PATH" ]]; then
+    root_cmd rm -f "$INSTALLED_SCRIPT_PATH"
+    removed "script instalado $INSTALLED_SCRIPT_PATH"
+  else
+    already_off "script instalado"
+  fi
+  [[ "$daemon_reload" -eq 0 ]] || root_cmd systemctl daemon-reload
+
+  if [[ -f "$UDEV_RULE_FILE" ]]; then
+    if gen_udev_rule | cmp -s - "$UDEV_RULE_FILE"; then
+      root_cmd rm -f "$UDEV_RULE_FILE"
+      root_cmd udevadm control --reload-rules || true
+      removed "regra udev ($UDEV_RULE_FILE)"
+    else
+      warn "$UDEV_RULE_FILE foi modificada manualmente, mantida"
+    fi
+  else
+    already_off "regra udev"
+  fi
+
+  if [[ -f "$NM_APPLET_AUTOSTART.bak" && ! -e "$NM_APPLET_AUTOSTART" ]]; then
+    root_cmd mv "$NM_APPLET_AUTOSTART.bak" "$NM_APPLET_AUTOSTART"
+    removed "nm-applet do sistema restaurado"
+  else
+    already_off "nm-applet do sistema (nada a restaurar)"
+  fi
+}
+
+report() {
+  if [[ "$1" == ok ]]; then
+    printf '[ok] %s\n' "$2"
+  else
+    printf '[faltando] %s: %s\n' "$2" "$3"
+    STATUS_FAIL=1
+  fi
+}
+
+show_network_details() {
+  local iface="$1"
+  log "Status geral de rede"
+  nmcli general status || true
+  nmcli device status || true
+
+  if [[ -n "$iface" ]]; then
+    log "Detalhes da interface Wi-Fi: $iface"
+    nmcli -f GENERAL.DEVICE,GENERAL.STATE,IP4.ADDRESS,IP4.GATEWAY device show "$iface" || true
+  fi
+}
+
+do_status() {
+  local iface entry cmd_name package_name
+
+  for entry in "${PACKAGES[@]}"; do
+    read -r cmd_name package_name <<< "$entry"
+    if has_cmd "$cmd_name"; then report ok "pacote $package_name"; else report faltando "pacote $package_name" "$cmd_name não encontrado"; fi
+  done
+
+  if udev_rule_ok; then report ok "regra udev"; else report faltando "regra udev" "$UDEV_RULE_FILE ausente ou sem $WIFI_MAC"; fi
+  if [[ -f "$NM_APPLET_AUTOSTART" ]]; then report faltando "nm-applet duplicado" "autostart do sistema ainda ativo"; else report ok "nm-applet duplicado desabilitado"; fi
+  if unit_on iwd.service; then report ok "iwd habilitado e ativo"; else report faltando "iwd" "desabilitado ou inativo"; fi
+  if unit_on NetworkManager.service; then report ok "NetworkManager habilitado e ativo"; else report faltando "NetworkManager" "desabilitado ou inativo"; fi
+  if selfheal_script_ok; then report ok "script instalado"; else report faltando "script instalado" "$INSTALLED_SCRIPT_PATH ausente ou diferente"; fi
+  if selfheal_unit_ok; then report ok "unit de auto recuperação"; else report faltando "unit de auto recuperação" "$SELFHEAL_SERVICE_PATH ausente ou diferente"; fi
+  if unit_enabled "$SELFHEAL_SERVICE_NAME"; then report ok "$SELFHEAL_SERVICE_NAME habilitado"; else report faltando "$SELFHEAL_SERVICE_NAME" "desabilitado"; fi
+
+  iface="$(detect_wifi_iface || true)"
+  if [[ -z "$iface" ]]; then
+    report faltando "interface Wi-Fi" "nenhuma detectada"
+  elif wifi_healthy "$iface"; then
+    report ok "interface $iface conectada com IPv4"
+  else
+    report faltando "interface $iface" "sem conexão ou sem IPv4"
+  fi
+
+  show_network_details "$iface"
+  return "$STATUS_FAIL"
 }
 
 run_self_heal() {
   local iface
 
-  has_cmd nmcli || die "nmcli não encontrado, rode o script sem parâmetros para bootstrap completo"
-  has_cmd rfkill || die "rfkill não encontrado, rode o script sem parâmetros para bootstrap completo"
+  has_cmd nmcli || die "nmcli não encontrado, rode '$SCRIPT_NAME enable' para o bootstrap completo"
+  has_cmd rfkill || die "rfkill não encontrado, rode '$SCRIPT_NAME enable' para o bootstrap completo"
 
   fix_tray_duplicates
   cleanup_old_fix_and_conflicts
@@ -348,35 +598,28 @@ run_self_heal() {
   [[ -n "$iface" ]] || die "nenhuma interface Wi-Fi detectada"
 
   restart_wifi_stack "$iface"
+
+  # Reatualiza iface pois pode ter mudado após reload do módulo
+  iface="$(detect_wifi_iface || true)"
+  [[ -n "$iface" ]] || die "nenhuma interface Wi-Fi detectada após restart"
+
   report_result "$iface"
 }
 
 main() {
-  local mode
-
-  mode="${1:---fix}"
-
-  case "$mode" in
-    --help|-h)
-      usage
-      exit 0
-      ;;
-    --status)
+  case "${1:-help}" in
+    status)
       has_cmd nmcli || die "nmcli não encontrado"
       has_cmd systemctl || die "systemctl não encontrado"
-      show_status
-      exit 0
+      do_status
       ;;
-    --self-heal)
-      run_self_heal
-      exit 0
-      ;;
-    --fix|--bootstrap|"")
-      bootstrap_full_fix
-      exit 0
-      ;;
+    enable) do_enable ;;
+    disable) do_disable ;;
+    self-heal) run_self_heal ;;
+    help|-h|--help) usage ;;
     *)
-      die "opção inválida: $mode"
+      usage >&2
+      exit 2
       ;;
   esac
 }
