@@ -1,0 +1,6 @@
+# Keep the Realtek RTL810xE PCIe link out of L0s and Clock PM.
+# US-007 measured 144 visible AER errors plus 102 rate-limited errors in 90 seconds
+# with both settings on, and zero errors in the same window with both settings off.
+# Reversal: remove this file, reload udev rules, and reboot.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8136", TEST=="link/l0s_aspm", ATTR{link/l0s_aspm}="0"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8136", TEST=="link/clkpm", ATTR{link/clkpm}="0"
