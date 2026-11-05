@@ -11,6 +11,10 @@ SELFHEAL_SERVICE_PATH="$ROOT/etc/systemd/system/${SELFHEAL_SERVICE_NAME}"
 INSTALLED_SCRIPT_REAL="/usr/local/sbin/fix-wifi"
 INSTALLED_SCRIPT_PATH="$ROOT$INSTALLED_SCRIPT_REAL"
 UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/70-wifi-name.rules"
+R8169_ASPM_RULE_FILE="$ROOT/etc/udev/rules.d/99-r8169-aspm-fix.rules"
+R8169_PCI_DIR="$ROOT/sys/bus/pci/devices/0000:01:00.0"
+R8169_L0S_ASPM="$R8169_PCI_DIR/link/l0s_aspm"
+R8169_CLKPM="$R8169_PCI_DIR/link/clkpm"
 NM_APPLET_AUTOSTART="$ROOT/etc/xdg/autostart/nm-applet.desktop"
 NM_CONF_FILE="$ROOT/etc/NetworkManager/NetworkManager.conf"
 NM_CONF_DIR="$ROOT/etc/NetworkManager/conf.d"
@@ -301,6 +305,17 @@ gen_udev_rule() {
   printf 'SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="%s", NAME="wlan0"\n' "$WIFI_MAC"
 }
 
+gen_r8169_aspm_rule() {
+  cat <<'EOF'
+# Keep the Realtek RTL810xE PCIe link out of L0s and Clock PM.
+# US-007 measured 144 visible AER errors plus 102 rate-limited errors in 90 seconds
+# with both settings on, and zero errors in the same window with both settings off.
+# Reversal: remove this file, reload udev rules, and reboot.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8136", TEST=="link/l0s_aspm", ATTR{link/l0s_aspm}="0"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8136", TEST=="link/clkpm", ATTR{link/clkpm}="0"
+EOF
+}
+
 gen_selfheal_unit() {
   cat <<EOF
 [Unit]
@@ -330,6 +345,36 @@ udev_rule_ok() { [[ -f "$UDEV_RULE_FILE" ]] && grep -q "$WIFI_MAC" "$UDEV_RULE_F
 selfheal_unit_ok() { [[ -f "$SELFHEAL_SERVICE_PATH" ]] && gen_selfheal_unit | cmp -s - "$SELFHEAL_SERVICE_PATH"; }
 selfheal_script_ok() { [[ -x "$INSTALLED_SCRIPT_PATH" ]] && cmp -s "$SCRIPT_PATH" "$INSTALLED_SCRIPT_PATH"; }
 
+r8169_aspm_rule_ok() { [[ -f "$R8169_ASPM_RULE_FILE" ]] && gen_r8169_aspm_rule | cmp -s - "$R8169_ASPM_RULE_FILE"; }
+
+apply_r8169_aspm_settings() {
+  if [[ ! -r "$R8169_L0S_ASPM" || ! -r "$R8169_CLKPM" ]]; then
+    already "RTL810xE ausente, regra será aplicada quando ela aparecer"
+    return
+  fi
+
+  if [[ "$(cat "$R8169_L0S_ASPM")" == 0 && "$(cat "$R8169_CLKPM")" == 0 ]]; then
+    already "L0s e clock PM da RTL810xE desabilitados"
+    return
+  fi
+
+  root_cmd sh -c 'printf 0 > "$1"; printf 0 > "$2"' sh "$R8169_L0S_ASPM" "$R8169_CLKPM"
+  [[ "$(cat "$R8169_L0S_ASPM")" == 0 && "$(cat "$R8169_CLKPM")" == 0 ]] || die "não foi possível desabilitar L0s e clock PM da RTL810xE"
+  applied_quiet "L0s e clock PM da RTL810xE desabilitados"
+}
+
+ensure_r8169_aspm_rule() {
+  if r8169_aspm_rule_ok; then
+    already "regra AER da RTL810xE ($R8169_ASPM_RULE_FILE)"
+  else
+    install_generated gen_r8169_aspm_rule "$R8169_ASPM_RULE_FILE" 0644
+    root_cmd udevadm control --reload-rules || true
+    applied_quiet "regra AER da RTL810xE"
+  fi
+
+  apply_r8169_aspm_settings
+}
+
 wifi_healthy() { # iface → conectado e com IPv4
   local iface="$1" state ip4
   state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v iface="$iface" '$1==iface {print $2; exit}')"
@@ -356,7 +401,7 @@ ensure_udev_mac_rule() {
 remove_wifi_backend_iwd_from_file() {
   local file_path="$1"
 
-  [[ -f "$file_path" ]] || return
+  [[ -f "$file_path" ]] || return 0
 
   if grep -q '^[[:space:]]*wifi\.backend=iwd[[:space:]]*$' "$file_path"; then
     root_cmd sed -i '/^[[:space:]]*wifi\.backend=iwd[[:space:]]*$/d' "$file_path"
@@ -467,6 +512,7 @@ do_enable() {
   done
 
   ensure_udev_mac_rule
+  ensure_r8169_aspm_rule
   fix_tray_duplicates
   cleanup_old_fix_and_conflicts
   ensure_selfheal_service
@@ -527,6 +573,18 @@ do_disable() {
     already_off "regra udev"
   fi
 
+  if [[ -f "$R8169_ASPM_RULE_FILE" ]]; then
+    if gen_r8169_aspm_rule | cmp -s - "$R8169_ASPM_RULE_FILE"; then
+      root_cmd rm -f "$R8169_ASPM_RULE_FILE"
+      root_cmd udevadm control --reload-rules || true
+      removed "regra AER da RTL810xE"
+    else
+      warn "$R8169_ASPM_RULE_FILE foi modificada manualmente, mantida"
+    fi
+  else
+    already_off "regra AER da RTL810xE"
+  fi
+
   if [[ -f "$NM_APPLET_AUTOSTART.bak" && ! -e "$NM_APPLET_AUTOSTART" ]]; then
     root_cmd mv "$NM_APPLET_AUTOSTART.bak" "$NM_APPLET_AUTOSTART"
     removed "nm-applet do sistema restaurado"
@@ -565,6 +623,16 @@ do_status() {
   done
 
   if udev_rule_ok; then report ok "regra udev"; else report faltando "regra udev" "$UDEV_RULE_FILE ausente ou sem $WIFI_MAC"; fi
+  if r8169_aspm_rule_ok; then report ok "regra AER da RTL810xE"; else report faltando "regra AER da RTL810xE" "$R8169_ASPM_RULE_FILE ausente ou diferente"; fi
+  if [[ -d "$R8169_PCI_DIR" ]]; then
+    if [[ "$(cat "$R8169_L0S_ASPM" 2>/dev/null)" == 0 && "$(cat "$R8169_CLKPM" 2>/dev/null)" == 0 ]]; then
+      report ok "L0s e clock PM da RTL810xE desabilitados"
+    else
+      report faltando "L0s e clock PM da RTL810xE" "valores atuais: l0s=$(cat "$R8169_L0S_ASPM" 2>/dev/null || true), clkpm=$(cat "$R8169_CLKPM" 2>/dev/null || true)"
+    fi
+  else
+    report ok "RTL810xE não presente neste host"
+  fi
   if [[ -f "$NM_APPLET_AUTOSTART" ]]; then report faltando "nm-applet duplicado" "autostart do sistema ainda ativo"; else report ok "nm-applet duplicado desabilitado"; fi
   if unit_on iwd.service; then report ok "iwd habilitado e ativo"; else report faltando "iwd" "desabilitado ou inativo"; fi
   if unit_on NetworkManager.service; then report ok "NetworkManager habilitado e ativo"; else report faltando "NetworkManager" "desabilitado ou inativo"; fi
