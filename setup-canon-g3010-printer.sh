@@ -1,0 +1,548 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Converges the local Canon G3010 CUPS setup on one IPPS queue.
+SCRIPT_NAME="$(basename "$0")"
+ROOT="${CANON_PRINTER_ROOT:-}"
+PRINTER_NAME="${CANON_PRINTER_NAME:-G3010USB}"
+PRINTER_URI="${CANON_PRINTER_URI:-ipps://814EF4000000.local:631/ipp/print}"
+CUPS_BROWSED_SERVICE="${CANON_PRINTER_CUPS_BROWSED_SERVICE:-cups-browsed.service}"
+UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
+STATE_DIR="${CANON_PRINTER_STATE_DIR:-$ROOT/var/lib/lubuntu-optimize}"
+STATE_FILE="$STATE_DIR/canon-g3010-printer.state"
+STATE_RULE_FILE="$STATE_DIR/canon-g3010-previous.rules"
+
+LPADMIN_BIN="${CANON_PRINTER_LPADMIN_BIN:-lpadmin}"
+LPSTAT_BIN="${CANON_PRINTER_LPSTAT_BIN:-lpstat}"
+CUPSENABLE_BIN="${CANON_PRINTER_CUPSENABLE_BIN:-cupsenable}"
+CUPSDISABLE_BIN="${CANON_PRINTER_CUPSDISABLE_BIN:-cupsdisable}"
+CUPSACCEPT_BIN="${CANON_PRINTER_CUPSACCEPT_BIN:-cupsaccept}"
+CUPSREJECT_BIN="${CANON_PRINTER_CUPSREJECT_BIN:-cupsreject}"
+SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
+UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
+SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
+
+DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series")
+STATUS_FAIL=0
+
+usage() {
+  cat <<EOF
+Uso: $SCRIPT_NAME status|enable|disable
+
+status   confere a fila Canon única, a regra udev e cups-browsed sem alterar o host
+enable   mantém apenas $PRINTER_NAME em $PRINTER_URI
+disable  restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
+EOF
+}
+
+die() {
+  printf 'Erro: %s\n' "$*" >&2
+  exit 1
+}
+
+already() { printf 'ja ok: %s\n' "$*"; }
+applied() { printf 'aplicado: %s\n' "$*"; }
+removed() { printf 'removido: %s\n' "$*"; }
+warn() { printf 'aviso: %s\n' "$*" >&2; }
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 não encontrado"
+}
+
+root_cmd() {
+  if [[ "${EUID}" -eq 0 || -n "$ROOT" ]]; then
+    "$@"
+  else
+    "$SUDO_BIN" "$@"
+  fi
+}
+
+gen_udev_rule() {
+  cat <<'EOF'
+# Stop the distribution's later printer auto-configuration rule for this Canon.
+# The intended queue is configured explicitly by setup-canon-g3010-printer.sh.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="183b", OPTIONS+="last_rule"
+EOF
+}
+
+state_value() {
+  local key="$1"
+  local fallback="${2:-}"
+
+  [[ -r "$STATE_FILE" ]] || {
+    printf '%s\n' "$fallback"
+    return
+  }
+
+  awk -F= -v key="$key" -v fallback="$fallback" '$1 == key { print substr($0, length(key) + 2); found=1; exit } END { if (!found) print fallback }' "$STATE_FILE"
+}
+
+state_update() {
+  local key="$1"
+  local value="$2"
+  local tmp
+
+  [[ -e "$STATE_FILE" ]] || die "estado de restauração ausente"
+  tmp="$(mktemp)"
+  awk -F= -v key="$key" -v value="$value" '
+    $1 == key { print key "=" value; found=1; next }
+    { print }
+    END { if (!found) print key "=" value }
+  ' "$STATE_FILE" >"$tmp"
+  root_cmd install -m 0600 "$tmp" "$STATE_FILE"
+  rm -f "$tmp"
+}
+
+queue_ppd_file() {
+  printf '%s/etc/cups/ppd/%s.ppd\n' "$ROOT" "$1"
+}
+
+state_ppd_file() {
+  printf '%s/%s.ppd\n' "$STATE_DIR" "$1"
+}
+
+queue_exists() {
+  "$LPSTAT_BIN" -p "$1" >/dev/null 2>&1
+}
+
+queue_uri() {
+  "$LPSTAT_BIN" -v "$1" 2>/dev/null | awk -F': ' 'NF > 1 { print $NF; exit }'
+}
+
+default_printer() {
+  "$LPSTAT_BIN" -d 2>/dev/null | awk 'NF { print $NF; exit }'
+}
+
+queue_is_enabled() {
+  local output
+  output="$("$LPSTAT_BIN" -p "$1" 2>/dev/null)" || return 1
+  ! grep -Eiq 'disabled|desabilitada' <<<"$output"
+}
+
+queue_accepts_jobs() {
+  local output
+  output="$("$LPSTAT_BIN" -a "$1" 2>/dev/null)" || return 1
+  ! grep -Eiq 'not accepting|não.*aceit' <<<"$output"
+}
+
+queue_matches() {
+  queue_exists "$PRINTER_NAME" && [[ "$(queue_uri "$PRINTER_NAME")" == "$PRINTER_URI" ]]
+}
+
+cups_browsed_disabled() {
+  ! "$SYSTEMCTL_BIN" is-enabled --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null &&
+    ! "$SYSTEMCTL_BIN" is-active --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null
+}
+
+udev_rule_matches() {
+  [[ -f "$UDEV_RULE_FILE" ]] && gen_udev_rule | cmp -s - "$UDEV_RULE_FILE"
+}
+
+backup_ppd_as() {
+  local source_queue="$1"
+  local backup_name="$2"
+  local source_path
+  source_path="$(queue_ppd_file "$source_queue")"
+
+  root_cmd test -r "$source_path" || return 0
+  root_cmd install -D -m 0600 "$source_path" "$(state_ppd_file "$backup_name")"
+}
+
+backup_ppd() {
+  backup_ppd_as "$1" "$1"
+}
+
+backup_udev_rule() {
+  root_cmd test -r "$UDEV_RULE_FILE" || return 0
+  root_cmd install -D -m 0600 "$UDEV_RULE_FILE" "$STATE_RULE_FILE"
+}
+
+snapshot_queue() {
+  local queue="$1"
+  local prefix="$2"
+  local present=0 enabled=0 accepting=0 uri
+
+  if queue_exists "$queue"; then
+    present=1
+    uri="$(queue_uri "$queue" || true)"
+    queue_is_enabled "$queue" && enabled=1
+    queue_accepts_jobs "$queue" && accepting=1
+    backup_ppd "$queue"
+  else
+    uri=""
+  fi
+
+  printf '%s_WAS_PRESENT=%s\n' "$prefix" "$present"
+  printf '%s_URI=%s\n' "$prefix" "$uri"
+  printf '%s_WAS_ENABLED=%s\n' "$prefix" "$enabled"
+  printf '%s_WAS_ACCEPTING=%s\n' "$prefix" "$accepting"
+}
+
+write_state_snapshot() {
+  local tmp cups_browsed_enabled=0 cups_browsed_active=0 index queue
+
+  [[ -e "$STATE_FILE" ]] && return
+
+  "$SYSTEMCTL_BIN" is-enabled --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null && cups_browsed_enabled=1 || true
+  "$SYSTEMCTL_BIN" is-active --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null && cups_browsed_active=1 || true
+  [[ -e "$UDEV_RULE_FILE" ]] && backup_udev_rule
+
+  tmp="$(mktemp)"
+  {
+    snapshot_queue "$PRINTER_NAME" QUEUE
+    printf 'DEFAULT_PRINTER=%s\n' "$(default_printer || true)"
+    printf 'CUPS_BROWSED_WAS_ENABLED=%s\n' "$cups_browsed_enabled"
+    printf 'CUPS_BROWSED_WAS_ACTIVE=%s\n' "$cups_browsed_active"
+    printf 'RULE_WAS_PRESENT=%s\n' "$([[ -e "$UDEV_RULE_FILE" ]] && printf 1 || printf 0)"
+    printf 'QUEUE_CHANGED=0\n'
+    printf 'DEFAULT_CHANGED=0\n'
+    printf 'QUEUE_ENABLE_CHANGED=0\n'
+    printf 'QUEUE_ACCEPT_CHANGED=0\n'
+    printf 'CUPS_BROWSED_CHANGED=0\n'
+    printf 'RULE_CREATED=0\n'
+    for index in "${!DUPLICATE_QUEUES[@]}"; do
+      queue="${DUPLICATE_QUEUES[$index]}"
+      snapshot_queue "$queue" "DUPLICATE_${index}"
+      printf 'DUPLICATE_%s_REMOVED=0\n' "$index"
+    done
+  } >"$tmp"
+  root_cmd install -D -m 0600 "$tmp" "$STATE_FILE"
+  rm -f "$tmp"
+}
+
+ensure_queue() {
+  if queue_matches; then
+    already "fila $PRINTER_NAME usa $PRINTER_URI"
+    return
+  fi
+
+  write_state_snapshot
+  root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$PRINTER_URI" -m everywhere
+  queue_matches || die "a fila $PRINTER_NAME não convergiu para $PRINTER_URI"
+  backup_ppd_as "$PRINTER_NAME" "${PRINTER_NAME}.managed"
+  state_update QUEUE_CHANGED 1
+  applied "fila $PRINTER_NAME em IPPS"
+}
+
+queue_configuration_is_managed() {
+  local managed_ppd
+  [[ "$(queue_uri "$PRINTER_NAME" || true)" == "$PRINTER_URI" ]] || return 1
+  managed_ppd="$(state_ppd_file "${PRINTER_NAME}.managed")"
+  [[ ! -e "$managed_ppd" ]] || root_cmd cmp -s "$managed_ppd" "$(queue_ppd_file "$PRINTER_NAME")"
+}
+
+ensure_default_printer() {
+  if [[ "$(default_printer || true)" == "$PRINTER_NAME" ]]; then
+    already "$PRINTER_NAME é a impressora padrão"
+    return
+  fi
+
+  write_state_snapshot
+  root_cmd "$LPADMIN_BIN" -d "$PRINTER_NAME"
+  [[ "$(default_printer || true)" == "$PRINTER_NAME" ]] || die "não foi possível definir $PRINTER_NAME como padrão"
+  state_update DEFAULT_CHANGED 1
+  applied "$PRINTER_NAME como impressora padrão"
+}
+
+ensure_queue_ready() {
+  if queue_is_enabled "$PRINTER_NAME"; then
+    already "fila $PRINTER_NAME habilitada"
+  else
+    write_state_snapshot
+    root_cmd "$CUPSENABLE_BIN" "$PRINTER_NAME"
+    queue_is_enabled "$PRINTER_NAME" || die "não foi possível habilitar $PRINTER_NAME"
+    state_update QUEUE_ENABLE_CHANGED 1
+    applied "fila $PRINTER_NAME habilitada"
+  fi
+
+  if queue_accepts_jobs "$PRINTER_NAME"; then
+    already "fila $PRINTER_NAME aceita trabalhos"
+  else
+    write_state_snapshot
+    root_cmd "$CUPSACCEPT_BIN" "$PRINTER_NAME"
+    queue_accepts_jobs "$PRINTER_NAME" || die "não foi possível fazer $PRINTER_NAME aceitar trabalhos"
+    state_update QUEUE_ACCEPT_CHANGED 1
+    applied "fila $PRINTER_NAME aceita trabalhos"
+  fi
+}
+
+ensure_cups_browsed_disabled() {
+  if cups_browsed_disabled; then
+    already "$CUPS_BROWSED_SERVICE desabilitado"
+    return
+  fi
+
+  write_state_snapshot
+  root_cmd "$SYSTEMCTL_BIN" disable --now "$CUPS_BROWSED_SERVICE"
+  cups_browsed_disabled || die "não foi possível desabilitar $CUPS_BROWSED_SERVICE"
+  state_update CUPS_BROWSED_CHANGED 1
+  applied "$CUPS_BROWSED_SERVICE desabilitado"
+}
+
+ensure_udev_rule() {
+  if udev_rule_matches; then
+    already "regra udev Canon"
+    return
+  fi
+
+  write_state_snapshot
+  local tmp
+  tmp="$(mktemp)"
+  gen_udev_rule >"$tmp"
+  root_cmd install -D -m 0644 "$tmp" "$UDEV_RULE_FILE"
+  rm -f "$tmp"
+  udev_rule_matches || die "a regra udev Canon não foi gravada corretamente"
+  state_update RULE_CREATED 1
+  root_cmd "$UDEVADM_BIN" control --reload-rules
+  applied "regra udev que bloqueia fila Canon genérica duplicada"
+}
+
+remove_duplicate_queues() {
+  local index queue
+
+  for index in "${!DUPLICATE_QUEUES[@]}"; do
+    queue="${DUPLICATE_QUEUES[$index]}"
+    if queue_exists "$queue"; then
+      write_state_snapshot
+      root_cmd "$LPADMIN_BIN" -x "$queue"
+      queue_exists "$queue" && die "não foi possível remover a fila duplicada $queue"
+      state_update "DUPLICATE_${index}_REMOVED" 1
+      removed "fila duplicada $queue"
+    else
+      already "fila duplicada $queue ausente"
+    fi
+  done
+}
+
+duplicate_queue_exists() {
+  local queue
+  for queue in "${DUPLICATE_QUEUES[@]}"; do
+    queue_exists "$queue" && return 0
+  done
+  return 1
+}
+
+report() {
+  if [[ "$1" == ok ]]; then
+    printf '[ok] %s\n' "$2"
+  else
+    printf '[faltando] %s: %s\n' "$2" "$3"
+    STATUS_FAIL=1
+  fi
+}
+
+do_status() {
+  local current_uri current_default
+
+  require_command "$LPSTAT_BIN"
+  require_command "$SYSTEMCTL_BIN"
+
+  if queue_exists "$PRINTER_NAME"; then
+    current_uri="$(queue_uri "$PRINTER_NAME" || true)"
+    if [[ "$current_uri" == "$PRINTER_URI" ]]; then
+      report ok "fila $PRINTER_NAME em IPPS"
+    else
+      report faltando "fila $PRINTER_NAME em IPPS" "URI atual: ${current_uri:-ausente}"
+    fi
+  else
+    report faltando "fila $PRINTER_NAME" "não existe"
+  fi
+
+  current_default="$(default_printer || true)"
+  if [[ "$current_default" == "$PRINTER_NAME" ]]; then
+    report ok "$PRINTER_NAME como padrão"
+  else
+    report faltando "impressora padrão" "atual: ${current_default:-nenhuma}"
+  fi
+
+  if queue_exists "$PRINTER_NAME" && queue_is_enabled "$PRINTER_NAME"; then report ok "fila $PRINTER_NAME habilitada"; else report faltando "fila $PRINTER_NAME" "desabilitada ou ausente"; fi
+  if queue_accepts_jobs "$PRINTER_NAME"; then report ok "fila $PRINTER_NAME aceita trabalhos"; else report faltando "fila $PRINTER_NAME" "não aceita trabalhos"; fi
+  if cups_browsed_disabled; then report ok "$CUPS_BROWSED_SERVICE desabilitado"; else report faltando "$CUPS_BROWSED_SERVICE" "habilitado, pode recriar filas genéricas"; fi
+  if udev_rule_matches; then report ok "regra udev Canon"; else report faltando "regra udev Canon" "$UDEV_RULE_FILE ausente ou diferente"; fi
+  if duplicate_queue_exists; then report faltando "filas Canon duplicadas" "uma das filas conhecidas ainda existe"; else report ok "filas Canon duplicadas ausentes"; fi
+
+  return "$STATUS_FAIL"
+}
+
+do_enable() {
+  require_command "$LPADMIN_BIN"
+  require_command "$LPSTAT_BIN"
+  require_command "$CUPSENABLE_BIN"
+  require_command "$CUPSACCEPT_BIN"
+  require_command "$SYSTEMCTL_BIN"
+  require_command "$UDEVADM_BIN"
+
+  ensure_queue
+  ensure_default_printer
+  ensure_queue_ready
+  ensure_cups_browsed_disabled
+  ensure_udev_rule
+  remove_duplicate_queues
+  do_status
+}
+
+restore_queue_configuration() {
+  local original_uri original_present original_ppd
+  [[ "$(state_value QUEUE_CHANGED 0)" == 1 ]] || return 0
+
+  if ! queue_configuration_is_managed; then
+    warn "a configuração atual de $PRINTER_NAME mudou após enable, mantida"
+    return
+  fi
+
+  original_present="$(state_value QUEUE_WAS_PRESENT 0)"
+  original_uri="$(state_value QUEUE_URI)"
+  original_ppd="$(state_ppd_file "$PRINTER_NAME")"
+
+  if [[ "$original_present" == 1 ]]; then
+    [[ -n "$original_uri" ]] || die "o estado salvo não contém a URI original de $PRINTER_NAME"
+    if [[ -e "$original_ppd" ]]; then
+      root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$original_uri" -P "$original_ppd"
+    else
+      root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$original_uri"
+      warn "PPD original não estava disponível; a URI original foi restaurada sem ele"
+    fi
+    applied "configuração anterior de $PRINTER_NAME restaurada"
+  else
+    root_cmd "$LPADMIN_BIN" -x "$PRINTER_NAME"
+    removed "fila criada $PRINTER_NAME"
+  fi
+}
+
+restore_queue_readiness() {
+  local was_enabled was_accepting
+  queue_exists "$PRINTER_NAME" || return 0
+
+  was_enabled="$(state_value QUEUE_WAS_ENABLED 0)"
+  was_accepting="$(state_value QUEUE_WAS_ACCEPTING 0)"
+
+  if [[ "$(state_value QUEUE_ENABLE_CHANGED 0)" == 1 && "$was_enabled" == 0 ]]; then
+    root_cmd "$CUPSDISABLE_BIN" "$PRINTER_NAME"
+    applied "estado desabilitado anterior de $PRINTER_NAME restaurado"
+  fi
+  if [[ "$(state_value QUEUE_ACCEPT_CHANGED 0)" == 1 && "$was_accepting" == 0 ]]; then
+    root_cmd "$CUPSREJECT_BIN" "$PRINTER_NAME"
+    applied "estado de rejeição anterior de $PRINTER_NAME restaurado"
+  fi
+}
+
+restore_default_printer() {
+  local previous_default
+  [[ "$(state_value DEFAULT_CHANGED 0)" == 1 ]] || return 0
+  [[ "$(default_printer || true)" == "$PRINTER_NAME" ]] || {
+    warn "a impressora padrão mudou após enable, mantida"
+    return
+  }
+
+  previous_default="$(state_value DEFAULT_PRINTER)"
+  if [[ -z "$previous_default" ]]; then
+    root_cmd "$LPADMIN_BIN" -d ""
+    removed "impressora padrão criada pelo script"
+    return 0
+  fi
+  queue_exists "$previous_default" || {
+    warn "a impressora padrão anterior $previous_default não existe mais"
+    return
+  }
+  root_cmd "$LPADMIN_BIN" -d "$previous_default"
+  applied "impressora padrão anterior $previous_default restaurada"
+}
+
+restore_duplicate_queue() {
+  local index="$1" queue="${DUPLICATE_QUEUES[$1]}" prefix original_uri original_ppd
+  prefix="DUPLICATE_${index}"
+
+  [[ "$(state_value "${prefix}_REMOVED" 0)" == 1 ]] || return 0
+  [[ "$(state_value "${prefix}_WAS_PRESENT" 0)" == 1 ]] || return 0
+  if queue_exists "$queue"; then
+    warn "a fila $queue foi recriada ou alterada após enable, mantida"
+    return
+  fi
+
+  original_uri="$(state_value "${prefix}_URI")"
+  [[ -n "$original_uri" ]] || die "o estado salvo não contém a URI original de $queue"
+  original_ppd="$(state_ppd_file "$queue")"
+  if [[ -e "$original_ppd" ]]; then
+    root_cmd "$LPADMIN_BIN" -p "$queue" -v "$original_uri" -P "$original_ppd"
+  else
+    root_cmd "$LPADMIN_BIN" -p "$queue" -v "$original_uri"
+    warn "PPD original de $queue não estava disponível; URI restaurada sem ele"
+  fi
+
+  if [[ "$(state_value "${prefix}_WAS_ENABLED" 0)" == 1 ]]; then root_cmd "$CUPSENABLE_BIN" "$queue"; else root_cmd "$CUPSDISABLE_BIN" "$queue"; fi
+  if [[ "$(state_value "${prefix}_WAS_ACCEPTING" 0)" == 1 ]]; then root_cmd "$CUPSACCEPT_BIN" "$queue"; else root_cmd "$CUPSREJECT_BIN" "$queue"; fi
+  applied "fila anterior $queue restaurada"
+}
+
+restore_cups_browsed() {
+  local was_enabled was_active
+  [[ "$(state_value CUPS_BROWSED_CHANGED 0)" == 1 ]] || return 0
+  was_enabled="$(state_value CUPS_BROWSED_WAS_ENABLED 0)"
+  was_active="$(state_value CUPS_BROWSED_WAS_ACTIVE 0)"
+
+  if ! cups_browsed_disabled; then
+    warn "$CUPS_BROWSED_SERVICE mudou após enable, mantido"
+    return 0
+  fi
+
+  [[ "$was_enabled" != 1 ]] || root_cmd "$SYSTEMCTL_BIN" enable "$CUPS_BROWSED_SERVICE"
+  [[ "$was_active" != 1 ]] || root_cmd "$SYSTEMCTL_BIN" start "$CUPS_BROWSED_SERVICE"
+  applied "$CUPS_BROWSED_SERVICE restaurado"
+}
+
+remove_udev_rule() {
+  [[ "$(state_value RULE_CREATED 0)" == 1 ]] || return 0
+  if udev_rule_matches; then
+    if [[ "$(state_value RULE_WAS_PRESENT 0)" == 1 ]]; then
+      if [[ -e "$STATE_RULE_FILE" ]]; then
+        root_cmd install -m 0644 "$STATE_RULE_FILE" "$UDEV_RULE_FILE"
+        applied "regra udev Canon anterior restaurada"
+      else
+        warn "a regra udev anterior não pôde ser restaurada, a regra atual foi mantida"
+        return 0
+      fi
+    else
+      root_cmd rm -f "$UDEV_RULE_FILE"
+      removed "regra udev Canon"
+    fi
+    root_cmd "$UDEVADM_BIN" control --reload-rules
+  else
+    warn "$UDEV_RULE_FILE mudou após enable, mantida"
+  fi
+}
+
+do_disable() {
+  local index
+  if [[ ! -e "$STATE_FILE" ]]; then
+    already "nenhum estado aplicado por $SCRIPT_NAME para restaurar"
+    return
+  fi
+
+  require_command "$LPADMIN_BIN"
+  require_command "$LPSTAT_BIN"
+  require_command "$CUPSDISABLE_BIN"
+  require_command "$CUPSREJECT_BIN"
+  require_command "$SYSTEMCTL_BIN"
+  require_command "$UDEVADM_BIN"
+
+  for index in "${!DUPLICATE_QUEUES[@]}"; do restore_duplicate_queue "$index"; done
+  restore_default_printer
+  restore_queue_configuration
+  restore_queue_readiness
+  restore_cups_browsed
+  remove_udev_rule
+  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
+  for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")"; done
+}
+
+main() {
+  case "${1:-help}" in
+    status) do_status ;;
+    enable) do_enable ;;
+    disable) do_disable ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
