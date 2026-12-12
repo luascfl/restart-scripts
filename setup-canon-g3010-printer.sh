@@ -102,7 +102,10 @@ state_ppd_file() {
 }
 
 queue_exists() {
-  "$LPSTAT_BIN" -p "$1" >/dev/null 2>&1
+  local output reported
+  output="$("$LPSTAT_BIN" -p "$1" 2>/dev/null)" || return 1
+  reported="$(awk 'NR == 1 && $1 == "printer" { print $2; exit }' <<<"$output")"
+  [[ "$reported" == "$1" ]]
 }
 
 queue_uri() {
@@ -321,6 +324,16 @@ duplicate_queue_exists() {
   done
   return 1
 }
+report_discovered_destinations() {
+  local available queue
+  available="$("$LPSTAT_BIN" -e 2>/dev/null)" || return 0
+
+  for queue in "${DUPLICATE_QUEUES[@]}"; do
+    if ! queue_exists "$queue" && grep -Fqx -- "$queue" <<<"$available"; then
+      printf '[info] %s foi descoberto na rede, não é uma fila CUPS local; pode aparecer no seletor enquanto Bonjour estiver ativo\n' "$queue"
+    fi
+  done
+}
 
 report() {
   if [[ "$1" == ok ]]; then
@@ -359,7 +372,12 @@ do_status() {
   if queue_accepts_jobs "$PRINTER_NAME"; then report ok "fila $PRINTER_NAME aceita trabalhos"; else report faltando "fila $PRINTER_NAME" "não aceita trabalhos"; fi
   if cups_browsed_disabled; then report ok "$CUPS_BROWSED_SERVICE desabilitado"; else report faltando "$CUPS_BROWSED_SERVICE" "habilitado, pode recriar filas genéricas"; fi
   if udev_rule_matches; then report ok "regra udev Canon"; else report faltando "regra udev Canon" "$UDEV_RULE_FILE ausente ou diferente"; fi
-  if duplicate_queue_exists; then report faltando "filas Canon duplicadas" "uma das filas conhecidas ainda existe"; else report ok "filas Canon duplicadas ausentes"; fi
+  if duplicate_queue_exists; then
+    report faltando "filas CUPS duplicadas" "uma das filas locais conhecidas ainda existe"
+  else
+    report ok "filas CUPS duplicadas ausentes"
+  fi
+  report_discovered_destinations
 
   return "$STATUS_FAIL"
 }
