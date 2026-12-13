@@ -28,13 +28,18 @@ LPA_BIN="${CANON_PRINTER_LPA_BIN:-/usr/sbin/legacy-printer-app}"
 LPA_DISTRO_SERVICE="${CANON_PRINTER_LPA_DISTRO_SERVICE:-legacy-printer-app.service}"
 USB_APP_PORT="${CANON_PRINTER_USB_APP_PORT:-8631}"
 USB_APP_QUEUE_NAME="${CANON_PRINTER_USB_APP_QUEUE_NAME:-g3010-usb}"
-USB_APP_DRIVER="${CANON_PRINTER_USB_APP_DRIVER:-canon--g-3010--ver-5-60-en}"
+USB_APP_DRIVER="${CANON_PRINTER_USB_APP_DRIVER:-canon--g-3010--borderless-ver-5-60-user-added-en}"
 USB_APP_SYSTEM_URI="ipp://127.0.0.1:${USB_APP_PORT}/ipp/system"
 USB_IPP_URI="ipp://127.0.0.1:${USB_APP_PORT}/ipp/print/${USB_APP_QUEUE_NAME}"
 USB_APP_SERVICE_NAME="canon-g3010-usb-app.service"
 USB_APP_SERVICE_FILE="$ROOT/etc/systemd/system/$USB_APP_SERVICE_NAME"
 USB_APP_SPOOL_DIR="$ROOT/var/spool/canon-g3010-usb-app"
 USB_APP_STATE_DIR="$ROOT/var/lib/canon-g3010-usb-app"
+USB_APP_PPD_DIR="$USB_APP_STATE_DIR/ppd"
+USB_APP_PPD_FILE="$USB_APP_PPD_DIR/canong3010-borderless.ppd"
+USB_APP_FILTER_DIR="$USB_APP_STATE_DIR/filter"
+USB_APP_FILTER_FILE="$USB_APP_FILTER_DIR/rastertocanonij-borderless"
+USB_APP_REFRESHED=0
 CUPS_BROWSED_SERVICE="${CANON_PRINTER_CUPS_BROWSED_SERVICE:-cups-browsed.service}"
 UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
 ROUTE_HELPER_FILE="$ROOT/usr/local/sbin/canon-g3010-route"
@@ -233,6 +238,71 @@ WantedBy=multi-user.target
 EOF
 }
 
+gen_usb_app_ppd() {
+  "$PYTHON_BIN" - "$USB_PPD_FILE" <<'PY'
+import re
+import sys
+
+with open(sys.argv[1], "r", encoding="latin-1") as f:
+    txt = f.read()
+
+txt = txt.replace("*HWMargins: 0 0 0 0", "*HWMargins: 9.64 14.38 9.36 8.50")
+txt = txt.replace('*NickName: "Canon G3010 series Ver.5.60"', '*NickName: "Canon G3010 series Borderless Ver.5.60"')
+txt = txt.replace("rastertocanonij", "rastertocanonij-borderless")
+txt = txt.replace("(borderless)", " (Borderless)")
+
+dims = {m[0]: (m[1], m[2]) for m in re.findall(r'^\*PaperDimension\s+(\S+):\s+"(\d+)\s+(\d+)"', txt, re.M)}
+def fix_bl(m):
+    name = m.group(1)
+    if name in dims:
+        w, h = dims[name]
+        return f'*ImageableArea {name}: "0 0 {w} {h}"'
+    return m.group(0)
+
+txt = re.sub(r'^\*ImageableArea\s+(\S+\.bl):\s+"[^"]+"', fix_bl, txt, flags=re.M)
+txt = re.sub(r"^\*UIConstraints:\s+\*MediaType plain \*PageSize \S+\.bl\n", "", txt, flags=re.M)
+sys.stdout.buffer.write(txt.encode("latin-1"))
+PY
+}
+
+gen_usb_app_filter() {
+  cat <<'EOF'
+#!/usr/bin/env bash
+# Managed by setup-canon-g3010-printer.sh.
+# Maps zero-margin IPP borderless jobs to Canon's *.bl page size keywords
+# before invoking the official rastertocanonij filter with the original PPD.
+set -euo pipefail
+
+job_id="$1"
+user="$2"
+title="$3"
+copies="$4"
+opts="$5"
+shift 5
+
+if [[ "$opts" == *"media-bottom-margin=0"* && "$opts" == *"media-top-margin=0"* && "$opts" == *"media-left-margin=0"* && "$opts" == *"media-right-margin=0"* ]]; then
+  bl_size=""
+  case "$opts" in
+    *iso_a4_210x297mm*) bl_size="A4.bl" ;;
+    *na_letter_8.5x11in*) bl_size="Letter.bl" ;;
+    *na_index-4x6_4x6in*) bl_size="4x6.bl" ;;
+    *na_5x7_5x7in*) bl_size="5x7.bl" ;;
+    *na_govt-letter_8x10in*) bl_size="8x10.bl" ;;
+    *jpn_hagaki_100x148mm*) bl_size="Postcard.bl" ;;
+    *om_businesscard-bl_55.03x91.02mm*) bl_size="businesscard.bl" ;;
+    *oe_square-127-bl_5x5in*) bl_size="square127.bl" ;;
+    *oe_l-bl_3.5x5in*) bl_size="l.bl" ;;
+  esac
+  if [[ -n "$bl_size" ]]; then
+    opts="$(sed -E 's/(^| )PageSize=[^ ]+//g' <<<"$opts") PageSize=$bl_size"
+  fi
+fi
+
+export PPD="/usr/share/ppd/canong3010.ppd"
+exec /usr/lib/cups/filter/rastertocanonij "$job_id" "$user" "$title" "$copies" "$opts" "$@"
+EOF
+}
+
 gen_usb_app_service() {
   cat <<EOF
 [Unit]
@@ -244,10 +314,11 @@ Type=simple
 Environment=SPOOL_DIR=/var/spool/canon-g3010-usb-app
 Environment=STATE_DIR=/var/lib/canon-g3010-usb-app
 Environment=STATE_FILE=/var/lib/canon-g3010-usb-app/state.conf
-Environment=FILTER_DIR=/usr/lib/cups/filter
+Environment=PPD_DIRS=/var/lib/canon-g3010-usb-app/ppd
+Environment=FILTER_DIR=/var/lib/canon-g3010-usb-app/filter
 Environment=BACKEND_DIR=/usr/lib/cups/backend
 Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent
-ExecStartPre=/usr/bin/install -d -m 0755 /var/spool/canon-g3010-usb-app /var/lib/canon-g3010-usb-app
+ExecStartPre=/usr/bin/install -d -m 0755 /var/spool/canon-g3010-usb-app /var/lib/canon-g3010-usb-app /var/lib/canon-g3010-usb-app/ppd /var/lib/canon-g3010-usb-app/filter
 ExecStart=/usr/sbin/legacy-printer-app server -o listen-hostname=127.0.0.1 -o server-port=$USB_APP_PORT -o server-options=no-tls,no-web-interface
 ExecStop=/usr/sbin/legacy-printer-app -u $USB_APP_SYSTEM_URI shutdown
 Restart=on-failure
@@ -480,15 +551,15 @@ ensure_usb_app_ready() {
   wait_for_usb_app || return 1
   printers_out="\$("\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
   if grep -Fqx -- "\$USB_APP_QUEUE_NAME" <<<"\$printers_out"; then
-    if [[ -r "\$state_file" ]] && grep -Fq "driver=\"\$USB_APP_DRIVER\"" "\$state_file" && grep -Fq "uri=\"cups:\$usb_device_uri\"" "\$state_file"; then
+    if [[ -r "\$state_file" ]] && grep -Fq "driver=\"\$USB_APP_DRIVER\"" "\$state_file" && grep -Fq "uri=\"cups:\$usb_device_uri\"" "\$state_file" && grep -Fq "print-color-mode-default color" "\$state_file"; then
       return 0
     fi
-    "\$LPA_BIN" -u "\$USB_IPP_URI" modify -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null || {
+    "\$LPA_BIN" -u "\$USB_IPP_URI" modify -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null || {
       "\$LPA_BIN" -u "\$USB_IPP_URI" delete >/dev/null || true
-      "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+      "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null
     }
   else
-    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null
   fi
 }
 
@@ -911,8 +982,16 @@ wait_for_usb_app_ready() {
   return 1
 }
 
+usb_app_ppd_matches() {
+  [[ -r "$USB_PPD_FILE" && -f "$USB_APP_PPD_FILE" ]] && gen_usb_app_ppd | cmp -s - "$USB_APP_PPD_FILE"
+}
+
+usb_app_filter_matches() {
+  [[ -f "$USB_APP_FILTER_FILE" && -x "$USB_APP_FILTER_FILE" ]] && gen_usb_app_filter | cmp -s - "$USB_APP_FILTER_FILE"
+}
+
 ensure_usb_printer_app() {
-  local tmp printers_out
+  local tmp printers_out restart_needed=0
 
   if [[ ! -x "$LPA_BIN" ]]; then
     if [[ -n "$ROOT" ]]; then
@@ -933,6 +1012,39 @@ ensure_usb_printer_app() {
     applied "serviço padrão $LPA_DISTRO_SERVICE desabilitado (usando $USB_APP_SERVICE_NAME local)"
   fi
 
+  if [[ -r "$USB_PPD_FILE" ]]; then
+    if usb_app_ppd_matches; then
+      already "PPD USB borderless ($USB_APP_PPD_FILE)"
+    else
+      write_state_snapshot
+      tmp="$(mktemp)"
+      gen_usb_app_ppd >"$tmp"
+      root_cmd install -D -m 0644 "$tmp" "$USB_APP_PPD_FILE"
+      rm -f "$tmp"
+      usb_app_ppd_matches || die "o PPD $USB_APP_PPD_FILE não foi gravado corretamente"
+      state_update ROUTE_INSTALLED 1
+      applied "PPD USB borderless ($USB_APP_PPD_FILE)"
+      restart_needed=1
+    fi
+  fi
+
+  if usb_app_filter_matches; then
+    already "filtro USB borderless ($USB_APP_FILTER_FILE)"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_usb_app_filter >"$tmp"
+    root_cmd install -D -m 0755 "$tmp" "$USB_APP_FILTER_FILE"
+    rm -f "$tmp"
+    if [[ -x /usr/lib/cups/filter/cmdtocanonij3 ]]; then
+      root_cmd ln -sf /usr/lib/cups/filter/cmdtocanonij3 "$USB_APP_FILTER_DIR/cmdtocanonij3"
+    fi
+    usb_app_filter_matches || die "o filtro $USB_APP_FILTER_FILE não foi gravado corretamente"
+    state_update ROUTE_INSTALLED 1
+    applied "filtro USB borderless ($USB_APP_FILTER_FILE)"
+    restart_needed=1
+  fi
+
   if usb_app_service_matches; then
     already "serviço $USB_APP_SERVICE_NAME"
   else
@@ -947,29 +1059,40 @@ ensure_usb_printer_app() {
       root_cmd "$SYSTEMCTL_BIN" daemon-reload
     fi
     applied "serviço $USB_APP_SERVICE_NAME (IPP Everywhere USB em 127.0.0.1:$USB_APP_PORT)"
+    restart_needed=1
   fi
 
   refresh_desired_route
   if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
     if [[ -z "$ROOT" ]]; then
-      if ! usb_app_service_active; then
+      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && ! grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf"; then
+        root_cmd "$SYSTEMCTL_BIN" stop "$USB_APP_SERVICE_NAME" 2>/dev/null || true
+        root_cmd rm -f "$USB_APP_STATE_DIR/state.conf"
+        restart_needed=1
+      fi
+      if [[ "$restart_needed" == 1 ]]; then
+        root_cmd "$SYSTEMCTL_BIN" restart "$USB_APP_SERVICE_NAME"
+        USB_APP_REFRESHED=1
+      elif ! usb_app_service_active; then
         root_cmd "$SYSTEMCTL_BIN" start "$USB_APP_SERVICE_NAME"
       fi
       wait_for_usb_app_ready || die "serviço $USB_APP_SERVICE_NAME não respondeu em $USB_APP_SYSTEM_URI"
     fi
     printers_out="$("$LPA_BIN" -u "$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
     if grep -Fqx -- "$USB_APP_QUEUE_NAME" <<<"$printers_out"; then
-      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "uri=\"cups:$DESIRED_USB_DEVICE_URI\"" "$USB_APP_STATE_DIR/state.conf"; then
+      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "uri=\"cups:$DESIRED_USB_DEVICE_URI\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "print-color-mode-default color" "$USB_APP_STATE_DIR/state.conf"; then
         already "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
       else
-        root_cmd "$LPA_BIN" -u "$USB_IPP_URI" modify -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null || {
+        root_cmd "$LPA_BIN" -u "$USB_IPP_URI" modify -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null || {
           root_cmd "$LPA_BIN" -u "$USB_IPP_URI" delete >/dev/null || true
-          root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
+          root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null
         }
+        USB_APP_REFRESHED=1
         applied "fila USB IPP $USB_APP_QUEUE_NAME atualizada em $USB_APP_SERVICE_NAME"
       fi
     else
-      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
+      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null
+      USB_APP_REFRESHED=1
       applied "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
     fi
   elif [[ -z "$ROOT" ]] && usb_app_service_active; then
@@ -1112,7 +1235,7 @@ cache_wifi_ppd_if_current() {
 
 ensure_queue() {
   cache_wifi_ppd_if_current
-  if queue_matches; then
+  if queue_matches && [[ "$USB_APP_REFRESHED" != 1 ]]; then
     recover_unrecorded_queue_change
     if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
       already "fila $PRINTER_NAME usa USB ($DESIRED_ROUTE_URI)"
@@ -1676,6 +1799,11 @@ do_status() {
     report ok "legacy-printer-app ($LPA_BIN)"
   else
     report faltando "legacy-printer-app" "$LPA_BIN ausente (rode enable)"
+  fi
+  if usb_app_ppd_matches && usb_app_filter_matches; then
+    report ok "PPD e filtro USB borderless ($USB_APP_PPD_FILE)"
+  else
+    report faltando "PPD/filtro USB borderless" "$USB_APP_PPD_FILE ou $USB_APP_FILTER_FILE ausente/diferente (rode enable)"
   fi
   if usb_app_service_matches; then
     if [[ "$DESIRED_ROUTE_MODE" == usb ]] && ! usb_app_service_active; then
