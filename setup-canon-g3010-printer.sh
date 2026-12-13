@@ -21,10 +21,10 @@ CUPSREJECT_BIN="${CANON_PRINTER_CUPSREJECT_BIN:-cupsreject}"
 SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
 UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
 SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
-TIMEOUT_BIN="${CANON_PRINTER_TIMEOUT_BIN:-timeout}"
+PYTHON_BIN="${CANON_PRINTER_PYTHON_BIN:-python3}"
 LPSTAT_TIMEOUT_SECONDS="${CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS:-5}"
 QUEUE_READBACK_TIMEOUT_SECONDS="${CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS:-60}"
-QUEUE_READBACK_DEADLINE=0
+QUEUE_READBACK_DEADLINE_US=0
 QUEUE_LAST_URI=""
 
 DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series")
@@ -59,18 +59,50 @@ validate_timeouts() {
   [[ "$QUEUE_READBACK_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS deve ser um inteiro positivo"
 }
 
+epoch_microseconds() {
+  local timestamp="$EPOCHREALTIME"
+  printf '%s%06d' "${timestamp%.*}" "$((10#${timestamp#*.}))"
+}
+
+format_seconds() {
+  local microseconds="$1"
+  printf '%d.%06d' "$((microseconds / 1000000))" "$((microseconds % 1000000))"
+}
+
 run_lpstat() {
-  local duration="$LPSTAT_TIMEOUT_SECONDS"
+  "$PYTHON_BIN" -c '
+import os
+import signal
+import subprocess
+import sys
+import time
 
-  if ((QUEUE_READBACK_DEADLINE > 0)); then
-    local remaining=$((QUEUE_READBACK_DEADLINE - SECONDS))
-    ((remaining > 0)) || return 124
-    if ((remaining < duration)); then
-      duration="$remaining"
-    fi
-  fi
-
-  "$TIMEOUT_BIN" -s KILL "${duration}s" "$LPSTAT_BIN" "$@"
+query_timeout = float(sys.argv[1])
+deadline_us = int(sys.argv[2])
+if deadline_us and deadline_us <= time.time_ns() // 1000:
+    sys.exit(124)
+process = subprocess.Popen(sys.argv[3:], start_new_session=True)
+if deadline_us:
+    remaining_us = deadline_us - time.time_ns() // 1000
+    if remaining_us <= 0:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        sys.exit(124)
+    query_timeout = min(query_timeout, remaining_us / 1000000)
+try:
+    status = process.wait(timeout=query_timeout)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    sys.exit(124)
+sys.exit(status if status >= 0 else 128 - status)
+' "$LPSTAT_TIMEOUT_SECONDS" "$QUEUE_READBACK_DEADLINE_US" "$LPSTAT_BIN" "$@"
 }
 
 root_cmd() {
@@ -168,19 +200,35 @@ queue_matches() {
 }
 
 wait_for_queue_match() {
-  local attempt
+  local attempt now_us remaining_us sleep_us
 
   QUEUE_LAST_URI=""
-  QUEUE_READBACK_DEADLINE=$((SECONDS + QUEUE_READBACK_TIMEOUT_SECONDS))
-  for ((attempt = 0; attempt < QUEUE_READBACK_TIMEOUT_SECONDS && SECONDS < QUEUE_READBACK_DEADLINE; attempt++)); do
+  QUEUE_READBACK_DEADLINE_US=$(( $(epoch_microseconds) + QUEUE_READBACK_TIMEOUT_SECONDS * 1000000 ))
+  for ((attempt = 0; attempt < QUEUE_READBACK_TIMEOUT_SECONDS; attempt++)); do
+    now_us="$(epoch_microseconds)"
+    remaining_us=$((QUEUE_READBACK_DEADLINE_US - now_us))
+    ((remaining_us > 0)) || break
+
     if queue_matches; then
-      QUEUE_READBACK_DEADLINE=0
-      return 0
+      now_us="$(epoch_microseconds)"
+      if ((now_us < QUEUE_READBACK_DEADLINE_US)); then
+        QUEUE_READBACK_DEADLINE_US=0
+        return 0
+      fi
+      break
     fi
-    ((SECONDS < QUEUE_READBACK_DEADLINE)) || break
-    sleep 1
+
+    now_us="$(epoch_microseconds)"
+    remaining_us=$((QUEUE_READBACK_DEADLINE_US - now_us))
+    ((remaining_us > 0)) || break
+    if ((remaining_us > 1000000)); then
+      sleep_us=1000000
+    else
+      sleep_us="$remaining_us"
+    fi
+    sleep "$(format_seconds "$sleep_us")"
   done
-  QUEUE_READBACK_DEADLINE=0
+  QUEUE_READBACK_DEADLINE_US=0
   return 1
 }
 
@@ -450,7 +498,7 @@ do_status() {
   local current_uri current_default
 
   validate_timeouts
-  require_command "$TIMEOUT_BIN"
+  require_command "$PYTHON_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$SYSTEMCTL_BIN"
 
@@ -488,7 +536,7 @@ do_status() {
 
 do_enable() {
   validate_timeouts
-  require_command "$TIMEOUT_BIN"
+  require_command "$PYTHON_BIN"
   require_command "$LPADMIN_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$CUPSENABLE_BIN"
@@ -643,7 +691,7 @@ do_disable() {
   fi
 
   validate_timeouts
-  require_command "$TIMEOUT_BIN"
+  require_command "$PYTHON_BIN"
   require_command "$LPADMIN_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$CUPSDISABLE_BIN"
