@@ -5,7 +5,12 @@ set -euo pipefail
 SCRIPT_NAME="$(basename "$0")"
 ROOT="${CANON_PRINTER_ROOT:-}"
 PRINTER_NAME="${CANON_PRINTER_NAME:-G3010}"
-PRINTER_URI="${CANON_PRINTER_URI:-ipps://814EF4000000.local:631/ipp/print}"
+PRINTER_URI="${CANON_PRINTER_URI:-ipps://192.168.0.27:631/ipp/print}"
+PRINTER_MAC="${CANON_PRINTER_MAC:-34:9f:7b:81:4e:f4}"
+MDNS_FILTER_ENABLE="${CANON_PRINTER_MDNS_FILTER_ENABLE:-1}"
+MDNS_NFT_FILE="$ROOT/etc/lubuntu-optimize/canon-g3010-mdns-filter.nft"
+MDNS_SERVICE_NAME="canon-g3010-mdns-filter.service"
+MDNS_SERVICE_FILE="$ROOT/etc/systemd/system/$MDNS_SERVICE_NAME"
 USB_VENDOR_ID="${CANON_PRINTER_USB_VENDOR_ID:-04a9}"
 USB_PRODUCT_ID="${CANON_PRINTER_USB_PRODUCT_ID:-183b}"
 USB_PRODUCT_HEX="${USB_VENDOR_ID#0}/${USB_PRODUCT_ID#0}"
@@ -63,6 +68,7 @@ CUPSACCEPT_BIN="${CANON_PRINTER_CUPSACCEPT_BIN:-cupsaccept}"
 CUPSREJECT_BIN="${CANON_PRINTER_CUPSREJECT_BIN:-cupsreject}"
 SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
 UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
+NFT_BIN="${CANON_PRINTER_NFT_BIN:-/usr/sbin/nft}"
 SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
 PYTHON_BIN="${CANON_PRINTER_PYTHON_BIN:-python3}"
 DPKG_DIVERT_BIN="${CANON_PRINTER_DPKG_DIVERT_BIN:-dpkg-divert}"
@@ -179,6 +185,41 @@ gen_udev_rule() {
 # keep USB permissions/power stable, and route $PRINTER_NAME to USB (primary) or Wi-Fi IPPS (fallback).
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="$USB_VENDOR_ID", ATTR{idProduct}=="$USB_PRODUCT_ID", MODE="0666", ATTR{power/control}="on", RUN+="/usr/bin/systemctl --no-block start $ROUTE_SERVICE_NAME", OPTIONS+="last_rule"
 ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="$USB_PRODUCT_HEX/*", RUN+="/usr/bin/systemctl --no-block start $ROUTE_SERVICE_NAME"
+EOF
+}
+
+gen_mdns_nft_rules() {
+  cat <<EOF
+# Managed by setup-canon-g3010-printer.sh.
+# Drop mDNS (UDP 5353, IPv4+IPv6) from the Canon $PRINTER_NAME MAC on this host only
+# so Bonjour does not duplicate $PRINTER_NAME in local print dialogs while phones keep AirPrint/Mopria.
+table inet canon_g3010_mdns_filter
+delete table inet canon_g3010_mdns_filter
+
+table inet canon_g3010_mdns_filter {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ether saddr $PRINTER_MAC udp dport 5353 drop
+  }
+}
+EOF
+}
+
+gen_mdns_service() {
+  cat <<EOF
+[Unit]
+Description=Hide duplicate Canon $PRINTER_NAME Bonjour/mDNS discovery on this host
+Before=avahi-daemon.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/lubuntu-optimize/canon-g3010-mdns-filter.nft
+ExecStop=-/usr/sbin/nft delete table inet canon_g3010_mdns_filter
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -504,7 +545,7 @@ refresh_desired_route() {
 
 is_managed_queue_uri() {
   local uri="$1"
-  [[ "$uri" == "$PRINTER_URI" || "$uri" == "$USB_IPP_URI" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
+  [[ "$uri" == "$PRINTER_URI" || "$uri" == "$USB_IPP_URI" || "$uri" == "ipps://814EF4000000.local:631/ipp/print" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
 }
 
 queue_matches() {
@@ -593,6 +634,123 @@ usb_app_service_matches() {
 usb_app_service_active() {
   [[ -n "$ROOT" ]] && return 0
   "$SYSTEMCTL_BIN" is-active --quiet "$USB_APP_SERVICE_NAME" 2>/dev/null
+}
+
+mdns_nft_matches() {
+  [[ -f "$MDNS_NFT_FILE" ]] && gen_mdns_nft_rules | cmp -s - "$MDNS_NFT_FILE"
+}
+
+mdns_service_matches() {
+  [[ -f "$MDNS_SERVICE_FILE" ]] && gen_mdns_service | cmp -s - "$MDNS_SERVICE_FILE"
+}
+
+mdns_service_enabled() {
+  [[ -n "$ROOT" ]] && return 0
+  "$SYSTEMCTL_BIN" is-enabled --quiet "$MDNS_SERVICE_NAME" 2>/dev/null
+}
+
+mdns_service_active() {
+  [[ -n "$ROOT" ]] && return 0
+  "$SYSTEMCTL_BIN" is-active --quiet "$MDNS_SERVICE_NAME" 2>/dev/null
+}
+
+ensure_mdns_filter() {
+  local tmp changed=0
+  if [[ "$MDNS_FILTER_ENABLE" != 1 ]]; then
+    already "filtro mDNS local desabilitado por CANON_PRINTER_MDNS_FILTER_ENABLE=0"
+    return 0
+  fi
+
+  if [[ -z "$ROOT" && ! -x "$NFT_BIN" ]]; then
+    die "nft não encontrado em $NFT_BIN (necessário para o filtro mDNS local)"
+  fi
+
+  if mdns_nft_matches; then
+    already "regras nftables mDNS Canon ($MDNS_NFT_FILE)"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_mdns_nft_rules >"$tmp"
+    root_cmd install -D -m 0644 "$tmp" "$MDNS_NFT_FILE"
+    rm -f "$tmp"
+    mdns_nft_matches || die "as regras mDNS $MDNS_NFT_FILE não foram gravadas corretamente"
+    state_update MDNS_FILTER_INSTALLED 1
+    applied "regras nftables mDNS Canon ($PRINTER_MAC)"
+    changed=1
+  fi
+
+  if mdns_service_matches; then
+    already "serviço $MDNS_SERVICE_NAME"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_mdns_service >"$tmp"
+    root_cmd install -D -m 0644 "$tmp" "$MDNS_SERVICE_FILE"
+    rm -f "$tmp"
+    mdns_service_matches || die "o serviço $MDNS_SERVICE_FILE não foi gravado corretamente"
+    state_update MDNS_FILTER_INSTALLED 1
+    if [[ -z "$ROOT" ]]; then
+      root_cmd "$SYSTEMCTL_BIN" daemon-reload
+    fi
+    applied "serviço $MDNS_SERVICE_NAME"
+    changed=1
+  fi
+
+  if [[ -z "$ROOT" ]]; then
+    if mdns_service_enabled && mdns_service_active && [[ "$changed" == 0 ]]; then
+      already "filtro mDNS local ativo ($MDNS_SERVICE_NAME)"
+    else
+      write_state_snapshot
+      root_cmd "$SYSTEMCTL_BIN" enable "$MDNS_SERVICE_NAME"
+      root_cmd "$SYSTEMCTL_BIN" restart "$MDNS_SERVICE_NAME"
+      state_update MDNS_FILTER_INSTALLED 1
+      if "$SYSTEMCTL_BIN" is-active --quiet avahi-daemon.service 2>/dev/null; then
+        root_cmd "$SYSTEMCTL_BIN" restart avahi-daemon.service
+      fi
+      applied "filtro mDNS local ativo (Canon_G3010_series oculto neste host)"
+    fi
+  fi
+}
+
+remove_mdns_filter() {
+  local need_daemon_reload=0 removed_any=0
+  [[ "$(state_value MDNS_FILTER_INSTALLED 0)" == 1 || -e "$MDNS_NFT_FILE" || -e "$MDNS_SERVICE_FILE" ]] || return 0
+
+  if [[ -z "$ROOT" ]]; then
+    if "$SYSTEMCTL_BIN" is-active --quiet "$MDNS_SERVICE_NAME" 2>/dev/null || "$SYSTEMCTL_BIN" is-enabled --quiet "$MDNS_SERVICE_NAME" 2>/dev/null; then
+      root_cmd "$SYSTEMCTL_BIN" disable --now "$MDNS_SERVICE_NAME" || true
+      removed_any=1
+    fi
+  fi
+
+  if [[ -e "$MDNS_SERVICE_FILE" ]]; then
+    if mdns_service_matches; then
+      root_cmd rm -f "$MDNS_SERVICE_FILE"
+      need_daemon_reload=1
+      removed_any=1
+      removed "serviço $MDNS_SERVICE_NAME"
+    else
+      warn "$MDNS_SERVICE_FILE mudou após enable, mantido"
+    fi
+  fi
+
+  if [[ "$need_daemon_reload" == 1 && -z "$ROOT" ]]; then
+    root_cmd "$SYSTEMCTL_BIN" daemon-reload
+  fi
+
+  if [[ -e "$MDNS_NFT_FILE" ]]; then
+    if mdns_nft_matches; then
+      root_cmd rm -f "$MDNS_NFT_FILE"
+      removed_any=1
+      removed "regras nftables mDNS Canon ($MDNS_NFT_FILE)"
+    else
+      warn "$MDNS_NFT_FILE mudou após enable, mantido"
+    fi
+  fi
+
+  if [[ "$removed_any" == 1 && -z "$ROOT" ]] && "$SYSTEMCTL_BIN" is-active --quiet avahi-daemon.service 2>/dev/null; then
+    root_cmd "$SYSTEMCTL_BIN" restart avahi-daemon.service || true
+  fi
 }
 
 wait_for_usb_app_ready() {
@@ -776,6 +934,7 @@ write_state_snapshot() {
     printf 'CUPS_BROWSED_CHANGED=0\n'
     printf 'RULE_CREATED=0\n'
     printf 'ROUTE_INSTALLED=0\n'
+    printf 'MDNS_FILTER_INSTALLED=0\n'
     printf 'GS_DEV_CHANGED=0\n'
     for index in "${!DUPLICATE_QUEUES[@]}"; do
       queue="${DUPLICATE_QUEUES[$index]}"
@@ -1364,6 +1523,13 @@ do_status() {
   else
     report faltando "serviço $ROUTE_SERVICE_NAME" "$ROUTE_SERVICE_FILE ausente, diferente ou desabilitado"
   fi
+  if [[ "$MDNS_FILTER_ENABLE" == 1 ]]; then
+    if mdns_nft_matches && mdns_service_matches && mdns_service_enabled && mdns_service_active; then
+      report ok "filtro mDNS local Canon ($PRINTER_MAC)"
+    else
+      report faltando "filtro mDNS local Canon" "$MDNS_NFT_FILE ou $MDNS_SERVICE_NAME ausente/inativo (rode enable)"
+    fi
+  fi
   if duplicate_queue_exists; then
     report faltando "filas CUPS duplicadas" "uma das filas locais conhecidas ainda existe"
   else
@@ -1405,6 +1571,7 @@ do_enable() {
   ensure_default_printer
   ensure_queue_ready
   ensure_cups_browsed_disabled
+  ensure_mdns_filter
   ensure_route_automation
   ensure_udev_rule
   remove_duplicate_queues
@@ -1607,6 +1774,7 @@ do_disable() {
   require_command "$UDEVADM_BIN"
 
   remove_udev_rule
+  remove_mdns_filter
   remove_route_automation
   for index in "${!DUPLICATE_QUEUES[@]}"; do restore_duplicate_queue "$index"; done
   restore_default_printer
