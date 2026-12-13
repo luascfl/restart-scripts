@@ -21,6 +21,11 @@ CUPSREJECT_BIN="${CANON_PRINTER_CUPSREJECT_BIN:-cupsreject}"
 SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
 UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
 SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
+TIMEOUT_BIN="${CANON_PRINTER_TIMEOUT_BIN:-timeout}"
+LPSTAT_TIMEOUT_SECONDS="${CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS:-5}"
+QUEUE_READBACK_TIMEOUT_SECONDS="${CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS:-60}"
+QUEUE_READBACK_DEADLINE=0
+QUEUE_LAST_URI=""
 
 DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series")
 STATUS_FAIL=0
@@ -47,6 +52,25 @@ warn() { printf 'aviso: %s\n' "$*" >&2; }
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "$1 não encontrado"
+}
+
+validate_timeouts() {
+  [[ "$LPSTAT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS deve ser um inteiro positivo"
+  [[ "$QUEUE_READBACK_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS deve ser um inteiro positivo"
+}
+
+run_lpstat() {
+  local duration="$LPSTAT_TIMEOUT_SECONDS"
+
+  if ((QUEUE_READBACK_DEADLINE > 0)); then
+    local remaining=$((QUEUE_READBACK_DEADLINE - SECONDS))
+    ((remaining > 0)) || return 124
+    if ((remaining < duration)); then
+      duration="$remaining"
+    fi
+  fi
+
+  "$TIMEOUT_BIN" -s KILL "${duration}s" "$LPSTAT_BIN" "$@"
 }
 
 root_cmd() {
@@ -109,43 +133,55 @@ state_ppd_file() {
 
 queue_exists() {
   local output reported
-  output="$("$LPSTAT_BIN" -p "$1" 2>/dev/null)" || return 1
+  output="$(run_lpstat -p "$1" 2>/dev/null)" || return 1
   reported="$(awk 'NR == 1 && $1 == "printer" { print $2; exit }' <<<"$output")"
   [[ "$reported" == "$1" ]]
 }
 
 queue_uri() {
-  "$LPSTAT_BIN" -v "$1" 2>/dev/null | awk -F': ' 'NF > 1 { print $NF; exit }'
+  run_lpstat -v "$1" 2>/dev/null | awk -F': ' 'NF > 1 { print $NF; exit }'
 }
 
 default_printer() {
-  "$LPSTAT_BIN" -d 2>/dev/null | awk 'NF { print $NF; exit }'
+  run_lpstat -d 2>/dev/null | awk 'NF { print $NF; exit }'
 }
 
 queue_is_enabled() {
   local output
-  output="$("$LPSTAT_BIN" -p "$1" 2>/dev/null)" || return 1
+  output="$(run_lpstat -p "$1" 2>/dev/null)" || return 1
   ! grep -Eiq 'disabled|desabilitada' <<<"$output"
 }
 
 queue_accepts_jobs() {
   local output
-  output="$("$LPSTAT_BIN" -a "$1" 2>/dev/null)" || return 1
+  output="$(run_lpstat -a "$1" 2>/dev/null)" || return 1
   ! grep -Eiq 'not accepting|não.*aceit' <<<"$output"
 }
 
 queue_matches() {
-  queue_exists "$PRINTER_NAME" && [[ "$(queue_uri "$PRINTER_NAME")" == "$PRINTER_URI" ]]
+  local current_uri
+
+  queue_exists "$PRINTER_NAME" || return 1
+  current_uri="$(queue_uri "$PRINTER_NAME")" || return 1
+  QUEUE_LAST_URI="$current_uri"
+  [[ "$current_uri" == "$PRINTER_URI" ]]
 }
 
 wait_for_queue_match() {
   local attempt
 
-  for ((attempt = 0; attempt < 20; attempt++)); do
-    queue_matches && return 0
-    sleep 0.25
+  QUEUE_LAST_URI=""
+  QUEUE_READBACK_DEADLINE=$((SECONDS + QUEUE_READBACK_TIMEOUT_SECONDS))
+  for ((attempt = 0; attempt < QUEUE_READBACK_TIMEOUT_SECONDS && SECONDS < QUEUE_READBACK_DEADLINE; attempt++)); do
+    if queue_matches; then
+      QUEUE_READBACK_DEADLINE=0
+      return 0
+    fi
+    ((SECONDS < QUEUE_READBACK_DEADLINE)) || break
+    sleep 1
   done
-  queue_matches
+  QUEUE_READBACK_DEADLINE=0
+  return 1
 }
 
 recover_unrecorded_queue_change() {
@@ -273,7 +309,9 @@ ensure_queue() {
   root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$PRINTER_URI" -m everywhere
   capture_managed_queue_ppd
   state_update QUEUE_CHANGED 1
-  wait_for_queue_match || die "a fila $PRINTER_NAME não convergiu para $PRINTER_URI após 5 segundos"
+  if ! wait_for_queue_match; then
+    die "a fila $PRINTER_NAME não convergiu em até ${QUEUE_READBACK_TIMEOUT_SECONDS} segundos; última URI observada: ${QUEUE_LAST_URI:-indisponível}"
+  fi
   applied "fila $PRINTER_NAME em IPPS"
 }
 
@@ -390,7 +428,7 @@ duplicate_queue_exists() {
 }
 report_discovered_destinations() {
   local available queue
-  available="$("$LPSTAT_BIN" -e 2>/dev/null)" || return 0
+  available="$(run_lpstat -e 2>/dev/null)" || return 0
 
   for queue in "${DUPLICATE_QUEUES[@]}"; do
     if ! queue_exists "$queue" && grep -Fqx -- "$queue" <<<"$available"; then
@@ -411,6 +449,8 @@ report() {
 do_status() {
   local current_uri current_default
 
+  validate_timeouts
+  require_command "$TIMEOUT_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$SYSTEMCTL_BIN"
 
@@ -447,6 +487,8 @@ do_status() {
 }
 
 do_enable() {
+  validate_timeouts
+  require_command "$TIMEOUT_BIN"
   require_command "$LPADMIN_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$CUPSENABLE_BIN"
@@ -600,6 +642,8 @@ do_disable() {
     return
   fi
 
+  validate_timeouts
+  require_command "$TIMEOUT_BIN"
   require_command "$LPADMIN_BIN"
   require_command "$LPSTAT_BIN"
   require_command "$CUPSDISABLE_BIN"
