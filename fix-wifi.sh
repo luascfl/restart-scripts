@@ -22,6 +22,8 @@ LEGACY_BOOT_SERVICE="$ROOT/etc/systemd/system/fix-wifi-boot.service"
 LEGACY_WAIT_IWD="$ROOT/etc/systemd/system/NetworkManager.service.d/wait-iwd.conf"
 SYS_NET="$ROOT/sys/class/net"
 WIFI_MAC="5c:cd:5b:8c:c8:c8"   # MAC fixo da placa Intel AC 9462
+EDUROAM_PROFILE="${EDUROAM_PROFILE:-eduroam (from geteduroam)}"
+EDUROAM_API_URL="${EDUROAM_API_URL:-https://api.openai.com/v1/models}"
 APT_UPDATED=0
 CHANGES=0
 STATUS_FAIL=0
@@ -50,15 +52,34 @@ already_off() { log "ja desabilitado: $*"; }
 usage() {
   cat <<EOF
 Uso:
-  $SCRIPT_NAME status      confere cada componente e mostra detalhes de rede (somente leitura)
-  $SCRIPT_NAME enable      instala e habilita o que faltar; só reinicia a stack de rede se algo mudou
-                           ou se a conexão Wi-Fi não estiver saudável
-  $SCRIPT_NAME disable     remove a auto recuperação, a regra udev e restaura o nm-applet do sistema
-                           (NetworkManager e iwd continuam ativos, pacotes são mantidos)
-  $SCRIPT_NAME self-heal   reparo: reinicia a stack de rede agora (é o que o serviço de boot executa)
-  $SCRIPT_NAME help        mostra esta ajuda
+  $SCRIPT_NAME status                   confere cada componente e mostra detalhes de rede (somente leitura)
+  $SCRIPT_NAME enable                   instala e habilita o que faltar; só reinicia a stack de rede se algo mudou
+                                        ou se a conexão Wi-Fi não estiver saudável
+  $SCRIPT_NAME disable                  remove a auto recuperação, a regra udev e restaura o nm-applet do sistema
+                                        (NetworkManager e iwd continuam ativos, pacotes são mantidos)
+  $SCRIPT_NAME self-heal                reparo: reinicia a stack de rede agora (é o que o serviço de boot executa)
+  $SCRIPT_NAME eduroam [connect|status] ativa ou confere o perfil Eduroam importado via geteduroam (padrão: connect)
+  $SCRIPT_NAME help                     mostra esta ajuda
 
-Sobrescrita para teste: FIXWIFI_ROOT (prefixo dos caminhos de sistema).
+Sobrescritas:
+  FIXWIFI_ROOT     prefixo dos caminhos de sistema para teste
+  EDUROAM_PROFILE  nome do perfil NetworkManager do Eduroam (padrão: "$EDUROAM_PROFILE")
+EOF
+}
+
+eduroam_usage() {
+  cat <<EOF
+Uso: $SCRIPT_NAME eduroam [connect|status]
+
+Conector NetworkManager no Linux para um perfil Eduroam já importado pelo
+aplicativo oficial geteduroam.
+
+  connect  Remove perfis legados UFBA-Eduroam (SSID eduroam), ativa o perfil
+           configurado se ainda não estiver ativo e testa HTTPS em api.openai.com.
+           Este é o padrão.
+  status   Informa se o perfil Eduroam está ativo (sai com 0 se ativo, 2 se inativo).
+
+Defina EDUROAM_PROFILE para usar outro perfil NetworkManager existente.
 EOF
 }
 
@@ -674,6 +695,133 @@ run_self_heal() {
   report_result "$iface"
 }
 
+eduroam_find_wifi_devices() {
+  nmcli -t -f DEVICE,TYPE device status |
+    awk -F: '$2 == "wifi" { print $1 }'
+}
+
+eduroam_find_wifi_device() {
+  eduroam_find_wifi_devices | awk 'NR == 1 { print; exit }'
+}
+
+eduroam_is_visible() {
+  local wifi_device="$1"
+
+  nmcli -t -f SSID device wifi list ifname "$wifi_device" --rescan auto |
+    awk '$0 == "eduroam" { found = 1 } END { exit !found }'
+}
+
+eduroam_require_profile() {
+  nmcli -g connection.uuid connection show "$EDUROAM_PROFILE" >/dev/null 2>&1 ||
+    die "perfil NetworkManager não encontrado: $EDUROAM_PROFILE. Importe o perfil oficial com geteduroam primeiro."
+}
+
+eduroam_profile_is_active() {
+  local wifi_device="$1"
+  [[ "$(nmcli -g GENERAL.CONNECTION device show "$wifi_device" 2>/dev/null)" == "$EDUROAM_PROFILE" ]]
+}
+
+eduroam_find_active_profile_device() {
+  local wifi_device
+
+  while IFS= read -r wifi_device; do
+    if eduroam_profile_is_active "$wifi_device"; then
+      printf '%s\n' "$wifi_device"
+      return 0
+    fi
+  done < <(eduroam_find_wifi_devices)
+
+  return 1
+}
+
+eduroam_remove_legacy_profiles() {
+  local uuid name type ssid
+
+  [[ "$EDUROAM_PROFILE" == "UFBA-Eduroam" ]] && return
+
+  while IFS=: read -r uuid name type; do
+    [[ "$name" == "UFBA-Eduroam" && "$type" == "802-11-wireless" ]] || continue
+
+    ssid="$(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid")"
+    [[ "$ssid" == "eduroam" ]] || continue
+
+    log "eduroam: removendo perfil legado $name ($uuid)"
+    nmcli connection delete uuid "$uuid"
+  done < <(nmcli -t -f UUID,NAME,TYPE connection show)
+}
+
+eduroam_check_openai_reachability() {
+  local status
+
+  status="$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' "$EDUROAM_API_URL")" ||
+    die "eduroam: não foi possível estabelecer HTTPS com api.openai.com"
+
+  [[ "$status" != "000" ]] || die "eduroam: api.openai.com não retornou resposta HTTP"
+  log "eduroam: api.openai.com acessível (HTTP $status)"
+}
+
+eduroam_show_status() {
+  local active_wifi_device wifi_device
+
+  active_wifi_device="$(eduroam_find_active_profile_device || true)"
+  if [[ -n "$active_wifi_device" ]]; then
+    log "eduroam: perfil ativo em $active_wifi_device: $EDUROAM_PROFILE"
+    return
+  fi
+
+  wifi_device="$(eduroam_find_wifi_device)"
+  [[ -n "$wifi_device" ]] || die "eduroam: nenhuma interface Wi-Fi encontrada"
+  log "eduroam: perfil inativo em $wifi_device: $EDUROAM_PROFILE"
+  exit 2
+}
+
+eduroam_connect() {
+  local active_wifi_device wifi_device
+
+  has_cmd curl || die "eduroam: curl é obrigatório para connect"
+  eduroam_remove_legacy_profiles
+
+  active_wifi_device="$(eduroam_find_active_profile_device || true)"
+  if [[ -n "$active_wifi_device" ]]; then
+    log "eduroam: perfil já ativo em $active_wifi_device: $EDUROAM_PROFILE"
+  else
+    wifi_device="$(eduroam_find_wifi_device)"
+    [[ -n "$wifi_device" ]] || die "eduroam: nenhuma interface Wi-Fi encontrada"
+    eduroam_is_visible "$wifi_device" ||
+      die "eduroam: SSID eduroam não visível em $wifi_device; aproxime-se da rede e rode novamente"
+    log "eduroam: ativando $EDUROAM_PROFILE em $wifi_device"
+    nmcli --ask connection up "$EDUROAM_PROFILE" ifname "$wifi_device"
+  fi
+
+  eduroam_show_status
+  eduroam_check_openai_reachability
+}
+
+run_eduroam() {
+  local action="${1:-connect}"
+  case "$action" in
+    -h|--help|help)
+      eduroam_usage
+      return
+      ;;
+  esac
+
+  [[ "$(uname -s)" == "Linux" ]] ||
+    die "eduroam: este conector requer NetworkManager no Linux. No Windows, importe e conecte pelo aplicativo oficial geteduroam."
+
+  has_cmd nmcli || die "eduroam: nmcli não encontrado"
+  eduroam_require_profile
+
+  case "$action" in
+    connect) eduroam_connect ;;
+    status) eduroam_show_status ;;
+    *)
+      eduroam_usage >&2
+      exit 2
+      ;;
+  esac
+}
+
 main() {
   case "${1:-help}" in
     status)
@@ -684,6 +832,10 @@ main() {
     enable) do_enable ;;
     disable) do_disable ;;
     self-heal) run_self_heal ;;
+    eduroam)
+      shift
+      run_eduroam "${1:-connect}"
+      ;;
     help|-h|--help) usage ;;
     *)
       usage >&2
