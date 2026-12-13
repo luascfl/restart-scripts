@@ -57,6 +57,12 @@ root_cmd() {
   fi
 }
 
+root_path_exists() {
+  local result
+  result="$(root_cmd sh -c 'if test -e "$1"; then printf yes; else printf no; fi' sh "$1")" || return 2
+  [[ "$result" == yes ]]
+}
+
 gen_udev_rule() {
   cat <<'EOF'
 # Stop the distribution's later printer auto-configuration rule for this Canon.
@@ -69,12 +75,12 @@ state_value() {
   local key="$1"
   local fallback="${2:-}"
 
-  [[ -r "$STATE_FILE" ]] || {
+  [[ -e "$STATE_FILE" ]] || {
     printf '%s\n' "$fallback"
     return
   }
 
-  awk -F= -v key="$key" -v fallback="$fallback" '$1 == key { print substr($0, length(key) + 2); found=1; exit } END { if (!found) print fallback }' "$STATE_FILE"
+  root_cmd awk -F= -v key="$key" -v fallback="$fallback" '$1 == key { print substr($0, length(key) + 2); found=1; exit } END { if (!found) print fallback }' "$STATE_FILE"
 }
 
 state_update() {
@@ -84,7 +90,7 @@ state_update() {
 
   [[ -e "$STATE_FILE" ]] || die "estado de restauração ausente"
   tmp="$(mktemp)"
-  awk -F= -v key="$key" -v value="$value" '
+  root_cmd awk -F= -v key="$key" -v value="$value" '
     $1 == key { print key "=" value; found=1; next }
     { print }
     END { if (!found) print key "=" value }
@@ -132,6 +138,35 @@ queue_matches() {
   queue_exists "$PRINTER_NAME" && [[ "$(queue_uri "$PRINTER_NAME")" == "$PRINTER_URI" ]]
 }
 
+wait_for_queue_match() {
+  local attempt
+
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    queue_matches && return 0
+    sleep 0.25
+  done
+  queue_matches
+}
+
+recover_unrecorded_queue_change() {
+  local current_uri original_present original_uri
+
+  [[ -e "$STATE_FILE" ]] || return 0
+  [[ "$(state_value QUEUE_CHANGED 0)" == 1 ]] && return 0
+  current_uri="$(queue_uri "$PRINTER_NAME" || true)"
+  [[ "$current_uri" == "$PRINTER_URI" ]] || return 0
+
+  original_present="$(state_value QUEUE_WAS_PRESENT 0)"
+  original_uri="$(state_value QUEUE_URI)"
+  if [[ "$original_present" == 1 && "$original_uri" == "$current_uri" ]]; then
+    return 0
+  fi
+
+  capture_managed_queue_ppd
+  state_update QUEUE_CHANGED 1
+  applied "alteração anterior da fila registrada para permitir rollback"
+}
+
 cups_browsed_disabled() {
   ! "$SYSTEMCTL_BIN" is-enabled --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null &&
     ! "$SYSTEMCTL_BIN" is-active --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null
@@ -153,6 +188,20 @@ backup_ppd_as() {
 
 backup_ppd() {
   backup_ppd_as "$1" "$1"
+}
+
+capture_managed_queue_ppd() {
+  local current_ppd managed_ppd
+  current_ppd="$(queue_ppd_file "$PRINTER_NAME")"
+  managed_ppd="$(state_ppd_file "${PRINTER_NAME}.managed")"
+
+  if root_cmd test -r "$current_ppd"; then
+    root_cmd install -D -m 0600 "$current_ppd" "$managed_ppd"
+    state_update QUEUE_MANAGED_PPD_PRESENT 1
+  else
+    root_cmd rm -f "$managed_ppd"
+    state_update QUEUE_MANAGED_PPD_PRESENT 0
+  fi
 }
 
 backup_udev_rule() {
@@ -215,23 +264,38 @@ write_state_snapshot() {
 
 ensure_queue() {
   if queue_matches; then
+    recover_unrecorded_queue_change
     already "fila $PRINTER_NAME usa $PRINTER_URI"
     return
   fi
 
   write_state_snapshot
   root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$PRINTER_URI" -m everywhere
-  queue_matches || die "a fila $PRINTER_NAME não convergiu para $PRINTER_URI"
-  backup_ppd_as "$PRINTER_NAME" "${PRINTER_NAME}.managed"
+  capture_managed_queue_ppd
   state_update QUEUE_CHANGED 1
+  wait_for_queue_match || die "a fila $PRINTER_NAME não convergiu para $PRINTER_URI após 5 segundos"
   applied "fila $PRINTER_NAME em IPPS"
 }
 
 queue_configuration_is_managed() {
-  local managed_ppd
+  local managed_ppd managed_ppd_present current_ppd exists_status
   [[ "$(queue_uri "$PRINTER_NAME" || true)" == "$PRINTER_URI" ]] || return 1
   managed_ppd="$(state_ppd_file "${PRINTER_NAME}.managed")"
-  [[ ! -e "$managed_ppd" ]] || root_cmd cmp -s "$managed_ppd" "$(queue_ppd_file "$PRINTER_NAME")"
+  current_ppd="$(queue_ppd_file "$PRINTER_NAME")"
+  managed_ppd_present="$(state_value QUEUE_MANAGED_PPD_PRESENT unknown)"
+
+  case "$managed_ppd_present" in
+    1) [[ -e "$managed_ppd" ]] && root_cmd cmp -s "$managed_ppd" "$current_ppd" ;;
+    0)
+      if root_path_exists "$current_ppd"; then
+        return 1
+      else
+        exists_status=$?
+      fi
+      [[ "$exists_status" == 1 ]]
+      ;;
+    *) [[ -e "$managed_ppd" ]] && root_cmd cmp -s "$managed_ppd" "$current_ppd" ;;
+  esac
 }
 
 ensure_default_printer() {
