@@ -16,6 +16,7 @@ R8169_PCI_DIR="$ROOT/sys/bus/pci/devices/0000:01:00.0"
 R8169_L0S_ASPM="$R8169_PCI_DIR/link/l0s_aspm"
 R8169_CLKPM="$R8169_PCI_DIR/link/clkpm"
 NM_APPLET_AUTOSTART="$ROOT/etc/xdg/autostart/nm-applet.desktop"
+NM_TRAY_CONF_FILE="$ROOT/etc/xdg/nm-tray/nm-tray.conf"
 NM_CONF_FILE="$ROOT/etc/NetworkManager/NetworkManager.conf"
 NM_CONF_DIR="$ROOT/etc/NetworkManager/conf.d"
 LEGACY_BOOT_SERVICE="$ROOT/etc/systemd/system/fix-wifi-boot.service"
@@ -308,6 +309,13 @@ gen_udev_rule() {
   printf 'SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="%s", NAME="wlan0"\n' "$WIFI_MAC"
 }
 
+gen_nm_tray_conf() {
+  cat <<'EOF'
+[General]
+connectionsEditor=nm-connection-editor
+EOF
+}
+
 gen_r8169_aspm_rule() {
   cat <<'EOF'
 # Keep the Realtek RTL810xE PCIe link out of L0s and Clock PM.
@@ -345,6 +353,7 @@ install_generated() { # gerador destino modo
 }
 
 udev_rule_ok() { [[ -f "$UDEV_RULE_FILE" ]] && grep -q "$WIFI_MAC" "$UDEV_RULE_FILE" 2>/dev/null; }
+nm_tray_conf_ok() { [[ -f "$NM_TRAY_CONF_FILE" ]] && gen_nm_tray_conf | cmp -s - "$NM_TRAY_CONF_FILE"; }
 selfheal_unit_ok() { [[ -f "$SELFHEAL_SERVICE_PATH" ]] && gen_selfheal_unit | cmp -s - "$SELFHEAL_SERVICE_PATH"; }
 selfheal_script_ok() { [[ -x "$INSTALLED_SCRIPT_PATH" ]] && cmp -s "$SCRIPT_PATH" "$INSTALLED_SCRIPT_PATH"; }
 
@@ -433,6 +442,16 @@ fix_tray_duplicates() {
   fi
 }
 
+ensure_nm_tray_editor() {
+  if nm_tray_conf_ok; then
+    already "editor de conexões do nm-tray ($NM_TRAY_CONF_FILE)"
+    return
+  fi
+
+  install_generated gen_nm_tray_conf "$NM_TRAY_CONF_FILE" 0644
+  applied_quiet "editor de conexões do nm-tray ($NM_TRAY_CONF_FILE)"
+}
+
 cleanup_old_fix_and_conflicts() {
   local changed=0
   local conf_file
@@ -517,6 +536,7 @@ do_enable() {
   ensure_udev_mac_rule
   ensure_r8169_aspm_rule
   fix_tray_duplicates
+  ensure_nm_tray_editor
   cleanup_old_fix_and_conflicts
   ensure_selfheal_service
   ensure_networkmanager_enabled
@@ -595,6 +615,18 @@ do_disable() {
   else
     already_off "nm-applet do sistema (nada a restaurar)"
   fi
+
+  if [[ -f "$NM_TRAY_CONF_FILE" ]]; then
+    if gen_nm_tray_conf | cmp -s - "$NM_TRAY_CONF_FILE"; then
+      root_cmd rm -f "$NM_TRAY_CONF_FILE"
+      root_cmd rmdir --ignore-fail-on-non-empty "$(dirname "$NM_TRAY_CONF_FILE")" 2>/dev/null || true
+      removed "editor de conexões do nm-tray ($NM_TRAY_CONF_FILE)"
+    else
+      warn "$NM_TRAY_CONF_FILE foi modificada manualmente, mantida"
+    fi
+  else
+    already_off "editor de conexões do nm-tray"
+  fi
 }
 
 report() {
@@ -638,6 +670,7 @@ do_status() {
     report ok "RTL810xE não presente neste host"
   fi
   if [[ -f "$NM_APPLET_AUTOSTART" ]]; then report faltando "nm-applet duplicado" "autostart do sistema ainda ativo"; else report ok "nm-applet duplicado desabilitado"; fi
+  if nm_tray_conf_ok; then report ok "editor de conexões do nm-tray"; else report faltando "editor de conexões do nm-tray" "$NM_TRAY_CONF_FILE ausente ou diferente"; fi
   if unit_on iwd.service; then report ok "iwd habilitado e ativo"; else report faltando "iwd" "desabilitado ou inativo"; fi
   if unit_on NetworkManager.service; then report ok "NetworkManager habilitado e ativo"; else report faltando "NetworkManager" "desabilitado ou inativo"; fi
   if selfheal_script_ok; then report ok "script instalado"; else report faltando "script instalado" "$INSTALLED_SCRIPT_PATH ausente ou diferente"; fi
@@ -682,6 +715,7 @@ run_self_heal() {
   has_cmd rfkill || die "rfkill não encontrado, rode '$SCRIPT_NAME enable' para o bootstrap completo"
 
   fix_tray_duplicates
+  ensure_nm_tray_editor
   cleanup_old_fix_and_conflicts
 
   iface="$(detect_wifi_iface || true)"
