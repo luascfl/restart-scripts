@@ -4,7 +4,7 @@ set -euo pipefail
 # Converges the local Canon G3010 CUPS setup on one IPPS queue.
 SCRIPT_NAME="$(basename "$0")"
 ROOT="${CANON_PRINTER_ROOT:-}"
-PRINTER_NAME="${CANON_PRINTER_NAME:-G3010USB}"
+PRINTER_NAME="${CANON_PRINTER_NAME:-G3010}"
 PRINTER_URI="${CANON_PRINTER_URI:-ipps://814EF4000000.local:631/ipp/print}"
 CUPS_BROWSED_SERVICE="${CANON_PRINTER_CUPS_BROWSED_SERVICE:-cups-browsed.service}"
 UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
@@ -56,7 +56,7 @@ QUEUE_LAST_URI=""
 GS_DEV_BUILT_BIN=""
 GS_DEV_BUILT_COMMIT=""
 
-DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series")
+DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series" "G3010USB")
 STATUS_FAIL=0
 
 usage() {
@@ -344,10 +344,38 @@ snapshot_queue() {
   printf '%s_WAS_ACCEPTING=%s\n' "$prefix" "$accepting"
 }
 
+snapshot_queue_into_state() {
+  local queue="$1"
+  local prefix="$2"
+  local present=0 enabled=0 accepting=0 uri
+
+  if queue_exists "$queue"; then
+    present=1
+    uri="$(queue_uri "$queue" || true)"
+    queue_is_enabled "$queue" && enabled=1
+    queue_accepts_jobs "$queue" && accepting=1
+    backup_ppd "$queue"
+  else
+    uri=""
+  fi
+
+  state_update "${prefix}_WAS_PRESENT" "$present"
+  state_update "${prefix}_URI" "$uri"
+  state_update "${prefix}_WAS_ENABLED" "$enabled"
+  state_update "${prefix}_WAS_ACCEPTING" "$accepting"
+}
+
 write_state_snapshot() {
   local tmp cups_browsed_enabled=0 cups_browsed_active=0 index queue
 
-  [[ -e "$STATE_FILE" ]] && return
+  if [[ -e "$STATE_FILE" ]]; then
+    if [[ "$(state_value MANAGED_PRINTER_NAME)" != "$PRINTER_NAME" ]]; then
+      snapshot_queue_into_state "$PRINTER_NAME" QUEUE
+      state_update QUEUE_CHANGED 0
+      state_update MANAGED_PRINTER_NAME "$PRINTER_NAME"
+    fi
+    return
+  fi
 
   "$SYSTEMCTL_BIN" is-enabled --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null && cups_browsed_enabled=1 || true
   "$SYSTEMCTL_BIN" is-active --quiet "$CUPS_BROWSED_SERVICE" 2>/dev/null && cups_browsed_active=1 || true
@@ -355,6 +383,7 @@ write_state_snapshot() {
 
   tmp="$(mktemp)"
   {
+    printf 'MANAGED_PRINTER_NAME=%s\n' "$PRINTER_NAME"
     snapshot_queue "$PRINTER_NAME" QUEUE
     printf 'DEFAULT_PRINTER=%s\n' "$(default_printer || true)"
     printf 'CUPS_BROWSED_WAS_ENABLED=%s\n' "$cups_browsed_enabled"
@@ -369,6 +398,7 @@ write_state_snapshot() {
     printf 'GS_DEV_CHANGED=0\n'
     for index in "${!DUPLICATE_QUEUES[@]}"; do
       queue="${DUPLICATE_QUEUES[$index]}"
+      [[ "$queue" != "$PRINTER_NAME" ]] || continue
       snapshot_queue "$queue" "DUPLICATE_${index}"
       printf 'DUPLICATE_%s_REMOVED=0\n' "$index"
     done
@@ -486,10 +516,15 @@ remove_duplicate_queues() {
 
   for index in "${!DUPLICATE_QUEUES[@]}"; do
     queue="${DUPLICATE_QUEUES[$index]}"
+    [[ "$queue" != "$PRINTER_NAME" ]] || continue
     if queue_exists "$queue"; then
       write_state_snapshot
+      if [[ -z "$(state_value "DUPLICATE_${index}_WAS_PRESENT")" ]]; then
+        snapshot_queue_into_state "$queue" "DUPLICATE_${index}"
+      fi
       root_cmd "$LPADMIN_BIN" -x "$queue"
       queue_exists "$queue" && die "não foi possível remover a fila duplicada $queue"
+      root_cmd rm -f "$(state_ppd_file "${queue}.managed")"
       state_update "DUPLICATE_${index}_REMOVED" 1
       removed "fila duplicada $queue"
     else
@@ -501,6 +536,7 @@ remove_duplicate_queues() {
 duplicate_queue_exists() {
   local queue
   for queue in "${DUPLICATE_QUEUES[@]}"; do
+    [[ "$queue" != "$PRINTER_NAME" ]] || continue
     queue_exists "$queue" && return 0
   done
   return 1
@@ -806,6 +842,7 @@ report_discovered_destinations() {
   available="$(run_lpstat -e 2>/dev/null)" || return 0
 
   for queue in "${DUPLICATE_QUEUES[@]}"; do
+    [[ "$queue" != "$PRINTER_NAME" ]] || continue
     if ! queue_exists "$queue" && grep -Fqx -- "$queue" <<<"$available"; then
       printf '[info] %s foi descoberto na rede, não é uma fila CUPS local; pode aparecer no seletor enquanto Bonjour estiver ativo\n' "$queue"
     fi
@@ -966,6 +1003,7 @@ restore_default_printer() {
 
 restore_duplicate_queue() {
   local index="$1" queue="${DUPLICATE_QUEUES[$1]}" prefix original_uri original_ppd
+  [[ "$queue" != "$PRINTER_NAME" ]] || return 0
   prefix="DUPLICATE_${index}"
 
   [[ "$(state_value "${prefix}_REMOVED" 0)" == 1 ]] || return 0
@@ -1051,7 +1089,7 @@ do_disable() {
   remove_udev_rule
   restore_gs_dev
   root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
-  for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")"; done
+  for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")" "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}.managed")"; done
 }
 
 main() {
