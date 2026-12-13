@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Converges the local Canon G3010 CUPS setup on one IPPS queue.
+# Converges the local Canon G3010 CUPS setup on one queue (USB primary, Wi-Fi IPPS fallback).
 SCRIPT_NAME="$(basename "$0")"
 ROOT="${CANON_PRINTER_ROOT:-}"
 PRINTER_NAME="${CANON_PRINTER_NAME:-G3010}"
 PRINTER_URI="${CANON_PRINTER_URI:-ipps://814EF4000000.local:631/ipp/print}"
+USB_VENDOR_ID="${CANON_PRINTER_USB_VENDOR_ID:-04a9}"
+USB_PRODUCT_ID="${CANON_PRINTER_USB_PRODUCT_ID:-183b}"
+USB_PRODUCT_HEX="${USB_VENDOR_ID#0}/${USB_PRODUCT_ID#0}"
+USB_SYSFS_DIR="${CANON_PRINTER_USB_SYSFS_DIR:-$ROOT/sys/bus/usb/devices}"
+USB_PPD_FILE="${CANON_PRINTER_USB_PPD_FILE:-$ROOT/usr/share/ppd/canong3010.ppd}"
+CNIJBE2_BIN="${CANON_PRINTER_CNIJBE2_BIN:-/usr/lib/cups/backend/cnijbe2}"
 CUPS_BROWSED_SERVICE="${CANON_PRINTER_CUPS_BROWSED_SERVICE:-cups-browsed.service}"
 UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
+ROUTE_HELPER_FILE="$ROOT/usr/local/sbin/canon-g3010-route"
+ROUTE_SERVICE_NAME="canon-g3010-route.service"
+ROUTE_SERVICE_FILE="$ROOT/etc/systemd/system/$ROUTE_SERVICE_NAME"
 STATE_DIR="${CANON_PRINTER_STATE_DIR:-$ROOT/var/lib/lubuntu-optimize}"
 STATE_FILE="$STATE_DIR/canon-g3010-printer.state"
 STATE_RULE_FILE="$STATE_DIR/canon-g3010-previous.rules"
+WIFI_PPD_CACHE_FILE="$STATE_DIR/${PRINTER_NAME}.wifi.ppd"
 GS_DEV_META_FILE="$STATE_DIR/ghostscript-dev.meta"
 
 GS_DEV_ENABLE="${CANON_PRINTER_GS_DEV_ENABLE:-1}"
@@ -53,6 +63,8 @@ LPSTAT_TIMEOUT_SECONDS="${CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS:-5}"
 QUEUE_READBACK_TIMEOUT_SECONDS="${CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS:-60}"
 QUEUE_READBACK_DEADLINE_US=0
 QUEUE_LAST_URI=""
+DESIRED_ROUTE_MODE="wifi"
+DESIRED_ROUTE_URI="$PRINTER_URI"
 GS_DEV_BUILT_BIN=""
 GS_DEV_BUILT_COMMIT=""
 
@@ -63,8 +75,8 @@ usage() {
   cat <<EOF
 Uso: $SCRIPT_NAME status|enable|disable
 
-status   confere a fila Canon única, a regra udev, cups-browsed e o Ghostscript dev padrão sem alterar o host
-enable   mantém apenas $PRINTER_NAME em $PRINTER_URI e instala/atualiza o Ghostscript em desenvolvimento ($GS_DEV_BRANCH) como padrão
+status   confere a fila Canon única (USB primário, Wi-Fi IPPS fallback), udev, roteador, cups-browsed e Ghostscript dev sem alterar o host
+enable   mantém apenas $PRINTER_NAME (USB quando conectado, $PRINTER_URI no Wi-Fi) e instala/atualiza o Ghostscript dev ($GS_DEV_BRANCH) como padrão
 disable  restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
 EOF
 }
@@ -150,10 +162,169 @@ root_path_exists() {
 }
 
 gen_udev_rule() {
-  cat <<'EOF'
-# Stop the distribution's later printer auto-configuration rule for this Canon.
-# The intended queue is configured explicitly by setup-canon-g3010-printer.sh.
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="183b", OPTIONS+="last_rule"
+  cat <<EOF
+# Stop the distribution's later printer auto-configuration rule for this Canon,
+# keep USB permissions/power stable, and route $PRINTER_NAME to USB (primary) or Wi-Fi IPPS (fallback).
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="$USB_VENDOR_ID", ATTR{idProduct}=="$USB_PRODUCT_ID", MODE="0666", ATTR{power/control}="on", RUN+="/usr/bin/systemctl --no-block start $ROUTE_SERVICE_NAME", OPTIONS+="last_rule"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="$USB_PRODUCT_HEX/*", RUN+="/usr/bin/systemctl --no-block start $ROUTE_SERVICE_NAME"
+EOF
+}
+
+gen_route_service() {
+  cat <<EOF
+[Unit]
+Description=Route Canon $PRINTER_NAME CUPS queue between USB (primary) and Wi-Fi IPPS (fallback)
+After=cups.service avahi-daemon.service
+Wants=cups.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/canon-g3010-route
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+gen_route_helper() {
+  cat <<EOF
+#!/usr/bin/env bash
+# Managed by setup-canon-g3010-printer.sh.
+# Routes the Canon $PRINTER_NAME CUPS queue to USB when connected, or Wi-Fi IPPS otherwise.
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+readonly PRINTER_NAME="$PRINTER_NAME"
+readonly WIFI_URI="$PRINTER_URI"
+readonly USB_VENDOR_ID="$USB_VENDOR_ID"
+readonly USB_PRODUCT_ID="$USB_PRODUCT_ID"
+readonly USB_SYSFS_DIR="\${CANON_ROUTE_USB_SYSFS_DIR:-/sys/bus/usb/devices}"
+readonly USB_PPD_FILE="\${CANON_ROUTE_USB_PPD_FILE:-/usr/share/ppd/canong3010.ppd}"
+readonly CNIJBE2_BIN="\${CANON_ROUTE_CNIJBE2_BIN:-/usr/lib/cups/backend/cnijbe2}"
+readonly STATE_DIR="\${CANON_ROUTE_STATE_DIR:-/var/lib/lubuntu-optimize}"
+readonly CUPS_PPD_FILE="\${CANON_ROUTE_CUPS_PPD_FILE:-/etc/cups/ppd/\${PRINTER_NAME}.ppd}"
+readonly MANAGED_PPD_FILE="\$STATE_DIR/\${PRINTER_NAME}.managed.ppd"
+readonly WIFI_PPD_CACHE_FILE="\$STATE_DIR/\${PRINTER_NAME}.wifi.ppd"
+readonly LOCK_DIR="\${CANON_ROUTE_LOCK_DIR:-/run/lock}"
+readonly LOCK_FILE="\$LOCK_DIR/canon-g3010-route.lock"
+readonly PENDING_FILE="\$LOCK_DIR/canon-g3010-route.pending"
+readonly LPADMIN_BIN="\${CANON_ROUTE_LPADMIN_BIN:-lpadmin}"
+readonly LPSTAT_BIN="\${CANON_ROUTE_LPSTAT_BIN:-lpstat}"
+readonly CUPSENABLE_BIN="\${CANON_ROUTE_CUPSENABLE_BIN:-cupsenable}"
+readonly CUPSACCEPT_BIN="\${CANON_ROUTE_CUPSACCEPT_BIN:-cupsaccept}"
+readonly SETTLE_SECONDS="\${CANON_ROUTE_SETTLE_SECONDS:-2}"
+readonly JOB_WAIT_MAX_SECONDS="\${CANON_ROUTE_JOB_WAIT_MAX_SECONDS:-300}"
+
+NO_SETTLE=0
+case "\${1:-}" in
+  "") ;;
+  --no-settle) NO_SETTLE=1 ;;
+  *) printf 'Usage: %s [--no-settle]\n' "\${0##*/}" >&2; exit 2 ;;
+esac
+
+detect_usb_uri() {
+  local dev vid pid serial uri=""
+  for dev in "\$USB_SYSFS_DIR"/*; do
+    [[ -r "\$dev/idVendor" && -r "\$dev/idProduct" ]] || continue
+    vid="\$(cat "\$dev/idVendor" 2>/dev/null || true)"
+    pid="\$(cat "\$dev/idProduct" 2>/dev/null || true)"
+    if [[ "\$vid" == "\$USB_VENDOR_ID" && "\$pid" == "\$USB_PRODUCT_ID" ]]; then
+      if [[ -x "\$CNIJBE2_BIN" ]]; then
+        uri="\$("\$CNIJBE2_BIN" 2>/dev/null | awk '\$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print \$2; exit }')"
+      fi
+      if [[ -z "\$uri" && -r "\$dev/serial" ]]; then
+        serial="\$(tr -d '[:space:]' <"\$dev/serial" 2>/dev/null || true)"
+        [[ -n "\$serial" ]] && uri="cnijbe2://Canon/?port=usb&serial=\$serial"
+      fi
+      if [[ -n "\$uri" ]]; then
+        printf '%s\n' "\$uri"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+current_queue_uri() {
+  LC_ALL=C "\$LPSTAT_BIN" -v "\$PRINTER_NAME" 2>/dev/null | awk -F': ' 'NF > 1 { print \$NF; exit }'
+}
+
+wait_until_idle() {
+  local waited=0 active
+  while ((waited < JOB_WAIT_MAX_SECONDS)); do
+    active="\$(LC_ALL=C "\$LPSTAT_BIN" -o "\$PRINTER_NAME" 2>/dev/null || true)"
+    [[ -z "\$active" ]] && return 0
+    sleep 2
+    waited=\$((waited + 2))
+  done
+  return 1
+}
+
+sync_managed_ppd() {
+  if [[ -r "\$CUPS_PPD_FILE" ]]; then
+    install -D -m 0600 "\$CUPS_PPD_FILE" "\$MANAGED_PPD_FILE"
+  fi
+}
+
+cache_wifi_ppd() {
+  if [[ -r "\$CUPS_PPD_FILE" ]]; then
+    install -D -m 0600 "\$CUPS_PPD_FILE" "\$WIFI_PPD_CACHE_FILE"
+  fi
+}
+
+apply_route() {
+  local current_uri usb_uri
+
+  LC_ALL=C "\$LPSTAT_BIN" -p "\$PRINTER_NAME" >/dev/null 2>&1 || return 0
+  current_uri="\$(current_queue_uri || true)"
+
+  if [[ "\$current_uri" == "\$WIFI_URI" && ! -r "\$WIFI_PPD_CACHE_FILE" ]]; then
+    cache_wifi_ppd
+  fi
+
+  if [[ -r "\$USB_PPD_FILE" && -x "\$CNIJBE2_BIN" ]] && usb_uri="\$(detect_usb_uri)"; then
+    if [[ "\$current_uri" == "\$usb_uri" ]]; then
+      return 0
+    fi
+    wait_until_idle || return 0
+    "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$usb_uri" -P "\$USB_PPD_FILE"
+    "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
+    "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
+    sync_managed_ppd
+  else
+    if [[ "\$current_uri" == "\$WIFI_URI" ]]; then
+      return 0
+    fi
+    wait_until_idle || return 0
+    if [[ -r "\$WIFI_PPD_CACHE_FILE" ]]; then
+      "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -P "\$WIFI_PPD_CACHE_FILE"
+    else
+      "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere
+      cache_wifi_ppd
+    fi
+    "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
+    "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
+    sync_managed_ppd
+  fi
+}
+
+mkdir -p "\$LOCK_DIR"
+exec 9>"\$LOCK_FILE"
+if ! flock -n 9; then
+  : >"\$PENDING_FILE"
+  exit 0
+fi
+
+while :; do
+  rm -f "\$PENDING_FILE"
+  if [[ "\$NO_SETTLE" -eq 0 && "\$SETTLE_SECONDS" -gt 0 ]]; then
+    sleep "\$SETTLE_SECONDS"
+  fi
+  NO_SETTLE=0
+  apply_route
+  [[ -e "\$PENDING_FILE" ]] || break
+done
 EOF
 }
 
@@ -220,13 +391,57 @@ queue_accepts_jobs() {
   ! grep -Eiq 'not accepting|não.*aceit' <<<"$output"
 }
 
+detect_usb_uri() {
+  local dev vid pid serial uri=""
+  for dev in "$USB_SYSFS_DIR"/*; do
+    [[ -r "$dev/idVendor" && -r "$dev/idProduct" ]] || continue
+    vid="$(cat "$dev/idVendor" 2>/dev/null || true)"
+    pid="$(cat "$dev/idProduct" 2>/dev/null || true)"
+    if [[ "$vid" == "$USB_VENDOR_ID" && "$pid" == "$USB_PRODUCT_ID" ]]; then
+      if [[ -x "$CNIJBE2_BIN" ]]; then
+        uri="$("$CNIJBE2_BIN" 2>/dev/null | awk '$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print $2; exit }')"
+      fi
+      if [[ -z "$uri" && -r "$dev/serial" ]]; then
+        serial="$(tr -d '[:space:]' <"$dev/serial" 2>/dev/null || true)"
+        [[ -n "$serial" ]] && uri="cnijbe2://Canon/?port=usb&serial=$serial"
+      fi
+      if [[ -n "$uri" ]]; then
+        printf '%s\n' "$uri"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+can_use_usb_route() {
+  [[ -r "$USB_PPD_FILE" && -x "$CNIJBE2_BIN" ]]
+}
+
+refresh_desired_route() {
+  local usb_uri
+  if can_use_usb_route && usb_uri="$(detect_usb_uri)"; then
+    DESIRED_ROUTE_MODE="usb"
+    DESIRED_ROUTE_URI="$usb_uri"
+  else
+    DESIRED_ROUTE_MODE="wifi"
+    DESIRED_ROUTE_URI="$PRINTER_URI"
+  fi
+}
+
+is_managed_queue_uri() {
+  local uri="$1"
+  [[ "$uri" == "$PRINTER_URI" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
+}
+
 queue_matches() {
   local current_uri
 
+  refresh_desired_route
   queue_exists "$PRINTER_NAME" || return 1
   current_uri="$(queue_uri "$PRINTER_NAME")" || return 1
   QUEUE_LAST_URI="$current_uri"
-  [[ "$current_uri" == "$PRINTER_URI" ]]
+  [[ "$current_uri" == "$DESIRED_ROUTE_URI" ]]
 }
 
 wait_for_queue_match() {
@@ -268,7 +483,7 @@ recover_unrecorded_queue_change() {
   [[ -e "$STATE_FILE" ]] || return 0
   [[ "$(state_value QUEUE_CHANGED 0)" == 1 ]] && return 0
   current_uri="$(queue_uri "$PRINTER_NAME" || true)"
-  [[ "$current_uri" == "$PRINTER_URI" ]] || return 0
+  is_managed_queue_uri "$current_uri" || return 0
 
   original_present="$(state_value QUEUE_WAS_PRESENT 0)"
   original_uri="$(state_value QUEUE_URI)"
@@ -288,6 +503,19 @@ cups_browsed_disabled() {
 
 udev_rule_matches() {
   [[ -f "$UDEV_RULE_FILE" ]] && gen_udev_rule | cmp -s - "$UDEV_RULE_FILE"
+}
+
+route_helper_matches() {
+  [[ -f "$ROUTE_HELPER_FILE" && -x "$ROUTE_HELPER_FILE" ]] && gen_route_helper | cmp -s - "$ROUTE_HELPER_FILE"
+}
+
+route_service_matches() {
+  [[ -f "$ROUTE_SERVICE_FILE" ]] && gen_route_service | cmp -s - "$ROUTE_SERVICE_FILE"
+}
+
+route_service_enabled() {
+  [[ -n "$ROOT" ]] && return 0
+  "$SYSTEMCTL_BIN" is-enabled --quiet "$ROUTE_SERVICE_NAME" 2>/dev/null
 }
 
 backup_ppd_as() {
@@ -395,6 +623,7 @@ write_state_snapshot() {
     printf 'QUEUE_ACCEPT_CHANGED=0\n'
     printf 'CUPS_BROWSED_CHANGED=0\n'
     printf 'RULE_CREATED=0\n'
+    printf 'ROUTE_INSTALLED=0\n'
     printf 'GS_DEV_CHANGED=0\n'
     for index in "${!DUPLICATE_QUEUES[@]}"; do
       queue="${DUPLICATE_QUEUES[$index]}"
@@ -407,26 +636,52 @@ write_state_snapshot() {
   rm -f "$tmp"
 }
 
+cache_wifi_ppd_if_current() {
+  local current_uri current_ppd
+  current_uri="$(queue_uri "$PRINTER_NAME" || true)"
+  current_ppd="$(queue_ppd_file "$PRINTER_NAME")"
+  if [[ "$current_uri" == "$PRINTER_URI" ]] && root_cmd test -r "$current_ppd"; then
+    root_cmd install -D -m 0600 "$current_ppd" "$WIFI_PPD_CACHE_FILE"
+  fi
+}
+
 ensure_queue() {
+  cache_wifi_ppd_if_current
   if queue_matches; then
     recover_unrecorded_queue_change
-    already "fila $PRINTER_NAME usa $PRINTER_URI"
+    if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
+      already "fila $PRINTER_NAME usa USB ($DESIRED_ROUTE_URI)"
+    else
+      already "fila $PRINTER_NAME usa Wi-Fi IPPS ($DESIRED_ROUTE_URI)"
+    fi
     return
   fi
 
   write_state_snapshot
-  root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$PRINTER_URI" -m everywhere
+  if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
+    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -P "$USB_PPD_FILE"
+  elif root_cmd test -r "$WIFI_PPD_CACHE_FILE"; then
+    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -P "$WIFI_PPD_CACHE_FILE"
+  else
+    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -m everywhere
+  fi
+  cache_wifi_ppd_if_current
   capture_managed_queue_ppd
   state_update QUEUE_CHANGED 1
   if ! wait_for_queue_match; then
     die "a fila $PRINTER_NAME não convergiu em até ${QUEUE_READBACK_TIMEOUT_SECONDS} segundos; última URI observada: ${QUEUE_LAST_URI:-indisponível}"
   fi
-  applied "fila $PRINTER_NAME em IPPS"
+  if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
+    applied "fila $PRINTER_NAME em USB ($DESIRED_ROUTE_URI)"
+  else
+    applied "fila $PRINTER_NAME em Wi-Fi IPPS"
+  fi
 }
 
 queue_configuration_is_managed() {
-  local managed_ppd managed_ppd_present current_ppd exists_status
-  [[ "$(queue_uri "$PRINTER_NAME" || true)" == "$PRINTER_URI" ]] || return 1
+  local managed_ppd managed_ppd_present current_ppd exists_status current_uri
+  current_uri="$(queue_uri "$PRINTER_NAME" || true)"
+  is_managed_queue_uri "$current_uri" || return 1
   managed_ppd="$(state_ppd_file "${PRINTER_NAME}.managed")"
   current_ppd="$(queue_ppd_file "$PRINTER_NAME")"
   managed_ppd_present="$(state_value QUEUE_MANAGED_PPD_PRESENT unknown)"
@@ -508,7 +763,51 @@ ensure_udev_rule() {
   udev_rule_matches || die "a regra udev Canon não foi gravada corretamente"
   state_update RULE_CREATED 1
   root_cmd "$UDEVADM_BIN" control --reload-rules
-  applied "regra udev que bloqueia fila Canon genérica duplicada"
+  applied "regra udev Canon (USB primário, Wi-Fi fallback e bloqueio de fila duplicada)"
+}
+
+ensure_route_automation() {
+  local changed=0 tmp
+
+  if route_helper_matches; then
+    already "roteador automático USB/Wi-Fi ($ROUTE_HELPER_FILE)"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_route_helper >"$tmp"
+    root_cmd install -D -m 0755 "$tmp" "$ROUTE_HELPER_FILE"
+    rm -f "$tmp"
+    route_helper_matches || die "o roteador $ROUTE_HELPER_FILE não foi gravado corretamente"
+    state_update ROUTE_INSTALLED 1
+    applied "roteador automático USB/Wi-Fi ($ROUTE_HELPER_FILE)"
+    changed=1
+  fi
+
+  if route_service_matches; then
+    already "serviço $ROUTE_SERVICE_NAME"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_route_service >"$tmp"
+    root_cmd install -D -m 0644 "$tmp" "$ROUTE_SERVICE_FILE"
+    rm -f "$tmp"
+    route_service_matches || die "o serviço $ROUTE_SERVICE_FILE não foi gravado corretamente"
+    state_update ROUTE_INSTALLED 1
+    if [[ -z "$ROOT" ]]; then
+      root_cmd "$SYSTEMCTL_BIN" daemon-reload
+    fi
+    applied "serviço $ROUTE_SERVICE_NAME"
+    changed=1
+  fi
+
+  if route_service_enabled; then
+    already "serviço $ROUTE_SERVICE_NAME habilitado"
+  else
+    write_state_snapshot
+    root_cmd "$SYSTEMCTL_BIN" enable "$ROUTE_SERVICE_NAME"
+    state_update ROUTE_INSTALLED 1
+    applied "serviço $ROUTE_SERVICE_NAME habilitado"
+  fi
 }
 
 remove_duplicate_queues() {
@@ -864,12 +1163,17 @@ do_status() {
   require_command "$LPSTAT_BIN"
   require_command "$SYSTEMCTL_BIN"
 
+  refresh_desired_route
   if queue_exists "$PRINTER_NAME"; then
     current_uri="$(queue_uri "$PRINTER_NAME" || true)"
-    if [[ "$current_uri" == "$PRINTER_URI" ]]; then
-      report ok "fila $PRINTER_NAME em IPPS"
+    if [[ "$current_uri" == "$DESIRED_ROUTE_URI" ]]; then
+      if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
+        report ok "fila $PRINTER_NAME em USB ($current_uri)"
+      else
+        report ok "fila $PRINTER_NAME em Wi-Fi IPPS"
+      fi
     else
-      report faltando "fila $PRINTER_NAME em IPPS" "URI atual: ${current_uri:-ausente}"
+      report faltando "fila $PRINTER_NAME ($DESIRED_ROUTE_MODE esperado)" "URI atual: ${current_uri:-ausente}, esperada: $DESIRED_ROUTE_URI"
     fi
   else
     report faltando "fila $PRINTER_NAME" "não existe"
@@ -886,6 +1190,12 @@ do_status() {
   if queue_accepts_jobs "$PRINTER_NAME"; then report ok "fila $PRINTER_NAME aceita trabalhos"; else report faltando "fila $PRINTER_NAME" "não aceita trabalhos"; fi
   if cups_browsed_disabled; then report ok "$CUPS_BROWSED_SERVICE desabilitado"; else report faltando "$CUPS_BROWSED_SERVICE" "habilitado, pode recriar filas genéricas"; fi
   if udev_rule_matches; then report ok "regra udev Canon"; else report faltando "regra udev Canon" "$UDEV_RULE_FILE ausente ou diferente"; fi
+  if route_helper_matches; then report ok "roteador automático USB/Wi-Fi ($ROUTE_HELPER_FILE)"; else report faltando "roteador automático USB/Wi-Fi" "$ROUTE_HELPER_FILE ausente ou diferente"; fi
+  if route_service_matches && route_service_enabled; then
+    report ok "serviço $ROUTE_SERVICE_NAME habilitado"
+  else
+    report faltando "serviço $ROUTE_SERVICE_NAME" "$ROUTE_SERVICE_FILE ausente, diferente ou desabilitado"
+  fi
   if duplicate_queue_exists; then
     report faltando "filas CUPS duplicadas" "uma das filas locais conhecidas ainda existe"
   else
@@ -926,6 +1236,7 @@ do_enable() {
   ensure_default_printer
   ensure_queue_ready
   ensure_cups_browsed_disabled
+  ensure_route_automation
   ensure_udev_rule
   remove_duplicate_queues
   ensure_gs_dev
@@ -1063,6 +1374,35 @@ remove_udev_rule() {
   fi
 }
 
+remove_route_automation() {
+  [[ "$(state_value ROUTE_INSTALLED 0)" == 1 || -e "$ROUTE_HELPER_FILE" || -e "$ROUTE_SERVICE_FILE" ]] || return 0
+
+  if [[ -z "$ROOT" ]] && "$SYSTEMCTL_BIN" is-enabled --quiet "$ROUTE_SERVICE_NAME" 2>/dev/null; then
+    root_cmd "$SYSTEMCTL_BIN" disable "$ROUTE_SERVICE_NAME"
+  fi
+
+  if [[ -e "$ROUTE_SERVICE_FILE" ]]; then
+    if route_service_matches; then
+      root_cmd rm -f "$ROUTE_SERVICE_FILE"
+      if [[ -z "$ROOT" ]]; then
+        root_cmd "$SYSTEMCTL_BIN" daemon-reload
+      fi
+      removed "serviço $ROUTE_SERVICE_NAME"
+    else
+      warn "$ROUTE_SERVICE_FILE mudou após enable, mantido"
+    fi
+  fi
+
+  if [[ -e "$ROUTE_HELPER_FILE" ]]; then
+    if route_helper_matches; then
+      root_cmd rm -f "$ROUTE_HELPER_FILE"
+      removed "roteador automático USB/Wi-Fi ($ROUTE_HELPER_FILE)"
+    else
+      warn "$ROUTE_HELPER_FILE mudou após enable, mantido"
+    fi
+  fi
+}
+
 do_disable() {
   local index
   if [[ ! -e "$STATE_FILE" ]]; then
@@ -1079,14 +1419,15 @@ do_disable() {
   require_command "$SYSTEMCTL_BIN"
   require_command "$UDEVADM_BIN"
 
+  remove_udev_rule
+  remove_route_automation
   for index in "${!DUPLICATE_QUEUES[@]}"; do restore_duplicate_queue "$index"; done
   restore_default_printer
   restore_queue_configuration
   restore_queue_readiness
   restore_cups_browsed
-  remove_udev_rule
   restore_gs_dev
-  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
+  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$WIFI_PPD_CACHE_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
   for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")" "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}.managed")"; done
 }
 
