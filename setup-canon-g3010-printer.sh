@@ -261,6 +261,18 @@ def fix_bl(m):
 
 txt = re.sub(r'^\*ImageableArea\s+(\S+\.bl):\s+"[^"]+"', fix_bl, txt, flags=re.M)
 txt = re.sub(r"^\*UIConstraints:\s+\*MediaType plain \*PageSize \S+\.bl\n", "", txt, flags=re.M)
+
+quality_block = """*OpenUI *cupsPrintQuality/Print Quality: PickOne
+*DefaultcupsPrintQuality: Normal
+*cupsPrintQuality Draft/Draft: "<</HWResolution[300 300]>>setpagedevice"
+*cupsPrintQuality Normal/Normal: "<</HWResolution[600 600]>>setpagedevice"
+*cupsPrintQuality High/High: "<</HWResolution[600 600]>>setpagedevice"
+*CloseUI: *cupsPrintQuality
+
+*CloseGroup: *CNGeneral"""
+if "*OpenUI *cupsPrintQuality" not in txt:
+    txt = txt.replace("*CloseGroup: *CNGeneral", quality_block, 1)
+
 sys.stdout.buffer.write(txt.encode("latin-1"))
 PY
 }
@@ -270,7 +282,8 @@ gen_usb_app_filter() {
 #!/usr/bin/env bash
 # Managed by setup-canon-g3010-printer.sh.
 # Maps zero-margin IPP borderless jobs to Canon's *.bl page size keywords
-# before invoking the official rastertocanonij filter with the original PPD.
+# and promotes plain-paper High quality jobs to MediaType=matte (PhotographicMatte)
+# so Canon's rastertocanonij performs genuine multi-pass high-quality printing over USB.
 set -euo pipefail
 
 job_id="$1"
@@ -295,6 +308,14 @@ if [[ "$opts" == *"media-bottom-margin=0"* && "$opts" == *"media-top-margin=0"* 
   esac
   if [[ -n "$bl_size" ]]; then
     opts="$(sed -E 's/(^| )PageSize=[^ ]+//g' <<<"$opts") PageSize=$bl_size"
+  fi
+fi
+
+if [[ " $opts " == *" cupsPrintQuality=High "* || " $opts " == *" print-quality=5 "* ]]; then
+  if [[ " $opts " == *" MediaType=plain "* ]]; then
+    opts="$(sed -E 's/(^| )MediaType=plain( |$)/\1MediaType=matte\2/g' <<<"$opts")"
+  elif [[ " $opts " != *" MediaType="* ]]; then
+    opts="$opts MediaType=matte"
   fi
 fi
 
@@ -551,15 +572,15 @@ ensure_usb_app_ready() {
   wait_for_usb_app || return 1
   printers_out="\$("\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
   if grep -Fqx -- "\$USB_APP_QUEUE_NAME" <<<"\$printers_out"; then
-    if [[ -r "\$state_file" ]] && grep -Fq "driver=\"\$USB_APP_DRIVER\"" "\$state_file" && grep -Fq "uri=\"cups:\$usb_device_uri\"" "\$state_file" && grep -Fq "print-color-mode-default color" "\$state_file"; then
+    if [[ -r "\$state_file" ]] && grep -Fq "driver=\"\$USB_APP_DRIVER\"" "\$state_file" && grep -Fq "uri=\"cups:\$usb_device_uri\"" "\$state_file" && grep -Fq "print-color-mode-default color" "\$state_file" && grep -Fq "print-quality-default normal" "\$state_file"; then
       return 0
     fi
-    "\$LPA_BIN" -u "\$USB_IPP_URI" modify -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null || {
+    "\$LPA_BIN" -u "\$USB_IPP_URI" modify -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=normal >/dev/null || {
       "\$LPA_BIN" -u "\$USB_IPP_URI" delete >/dev/null || true
-      "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null
+      "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=normal >/dev/null
     }
   else
-    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=high >/dev/null
+    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" -o print-color-mode=color -o print-quality=normal >/dev/null
   fi
 }
 
@@ -1080,18 +1101,18 @@ ensure_usb_printer_app() {
     fi
     printers_out="$("$LPA_BIN" -u "$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
     if grep -Fqx -- "$USB_APP_QUEUE_NAME" <<<"$printers_out"; then
-      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "uri=\"cups:$DESIRED_USB_DEVICE_URI\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "print-color-mode-default color" "$USB_APP_STATE_DIR/state.conf"; then
+      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "uri=\"cups:$DESIRED_USB_DEVICE_URI\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "print-color-mode-default color" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "print-quality-default normal" "$USB_APP_STATE_DIR/state.conf"; then
         already "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
       else
-        root_cmd "$LPA_BIN" -u "$USB_IPP_URI" modify -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null || {
+        root_cmd "$LPA_BIN" -u "$USB_IPP_URI" modify -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=normal >/dev/null || {
           root_cmd "$LPA_BIN" -u "$USB_IPP_URI" delete >/dev/null || true
-          root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null
+          root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=normal >/dev/null
         }
         USB_APP_REFRESHED=1
         applied "fila USB IPP $USB_APP_QUEUE_NAME atualizada em $USB_APP_SERVICE_NAME"
       fi
     else
-      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=high >/dev/null
+      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" -o print-color-mode=color -o print-quality=normal >/dev/null
       USB_APP_REFRESHED=1
       applied "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
     fi
