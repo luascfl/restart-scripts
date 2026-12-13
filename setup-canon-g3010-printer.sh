@@ -11,6 +11,28 @@ UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
 STATE_DIR="${CANON_PRINTER_STATE_DIR:-$ROOT/var/lib/lubuntu-optimize}"
 STATE_FILE="$STATE_DIR/canon-g3010-printer.state"
 STATE_RULE_FILE="$STATE_DIR/canon-g3010-previous.rules"
+GS_DEV_META_FILE="$STATE_DIR/ghostscript-dev.meta"
+
+GS_DEV_ENABLE="${CANON_PRINTER_GS_DEV_ENABLE:-1}"
+GS_DEV_REPO="${CANON_PRINTER_GS_DEV_REPO:-https://github.com/ArtifexSoftware/ghostpdl.git}"
+GS_DEV_BRANCH="${CANON_PRINTER_GS_DEV_BRANCH:-master}"
+GS_DEV_JOBS="${CANON_PRINTER_GS_DEV_JOBS:-2}"
+GS_SYSTEM_BIN="$ROOT/usr/bin/gs"
+GS_DISTRIB_BIN="$ROOT/usr/bin/gs.distrib"
+GS_LOCAL_SHADOW_BIN="$ROOT/usr/local/bin/gs"
+GS_DEV_PREFIX="$ROOT/usr/local/lib/ghostscript-dev"
+GS_DEV_BIN="$GS_DEV_PREFIX/bin/gs"
+if [[ -n "${CANON_PRINTER_GS_DEV_SRC_DIR:-}" ]]; then
+  GS_DEV_SRC_DIR="$CANON_PRINTER_GS_DEV_SRC_DIR"
+elif [[ -n "$ROOT" ]]; then
+  GS_DEV_SRC_DIR="$ROOT/var/cache/lubuntu-optimize/ghostpdl"
+elif [[ "${EUID}" -eq 0 ]]; then
+  GS_DEV_SRC_DIR="/var/cache/lubuntu-optimize/ghostpdl"
+else
+  GS_DEV_SRC_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lubuntu-optimize/ghostpdl"
+fi
+GS_DEV_PREBUILT_BIN="${CANON_PRINTER_GS_DEV_PREBUILT_BIN:-}"
+GS_DEV_PREBUILT_COMMIT="${CANON_PRINTER_GS_DEV_PREBUILT_COMMIT:-}"
 
 LPADMIN_BIN="${CANON_PRINTER_LPADMIN_BIN:-lpadmin}"
 LPSTAT_BIN="${CANON_PRINTER_LPSTAT_BIN:-lpstat}"
@@ -22,21 +44,29 @@ SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
 UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
 SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
 PYTHON_BIN="${CANON_PRINTER_PYTHON_BIN:-python3}"
+DPKG_DIVERT_BIN="${CANON_PRINTER_DPKG_DIVERT_BIN:-dpkg-divert}"
+GIT_BIN="${CANON_PRINTER_GIT_BIN:-git}"
+APT_GET_BIN="${CANON_PRINTER_APT_GET_BIN:-apt-get}"
+DPKG_DEB_BIN="${CANON_PRINTER_DPKG_DEB_BIN:-dpkg-deb}"
+SHA256SUM_BIN="${CANON_PRINTER_SHA256SUM_BIN:-sha256sum}"
 LPSTAT_TIMEOUT_SECONDS="${CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS:-5}"
 QUEUE_READBACK_TIMEOUT_SECONDS="${CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS:-60}"
 QUEUE_READBACK_DEADLINE_US=0
 QUEUE_LAST_URI=""
+GS_DEV_BUILT_BIN=""
+GS_DEV_BUILT_COMMIT=""
 
 DUPLICATE_QUEUES=("G3010-series" "Canon_G3010_series")
 STATUS_FAIL=0
 
 usage() {
   cat <<EOF
-Uso: $SCRIPT_NAME status|enable|disable
+Uso: $SCRIPT_NAME status|enable|update-gs|disable
 
-status   confere a fila Canon única, a regra udev e cups-browsed sem alterar o host
-enable   mantém apenas $PRINTER_NAME em $PRINTER_URI
-disable  restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
+status     confere a fila Canon única, a regra udev, cups-browsed e o Ghostscript dev padrão sem alterar o host
+enable     mantém apenas $PRINTER_NAME em $PRINTER_URI e define o Ghostscript em desenvolvimento ($GS_DEV_BRANCH) como padrão
+update-gs  atualiza o Ghostscript em desenvolvimento se houver commit mais novo em $GS_DEV_REPO ($GS_DEV_BRANCH)
+disable    restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
 EOF
 }
 
@@ -57,6 +87,7 @@ require_command() {
 validate_timeouts() {
   [[ "$LPSTAT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_LPSTAT_TIMEOUT_SECONDS deve ser um inteiro positivo"
   [[ "$QUEUE_READBACK_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_QUEUE_READBACK_TIMEOUT_SECONDS deve ser um inteiro positivo"
+  [[ "$GS_DEV_JOBS" =~ ^[1-9][0-9]*$ ]] || die "CANON_PRINTER_GS_DEV_JOBS deve ser um inteiro positivo"
 }
 
 epoch_microseconds() {
@@ -203,6 +234,8 @@ wait_for_queue_match() {
   local attempt now_us remaining_us sleep_us
 
   QUEUE_LAST_URI=""
+GS_DEV_BUILT_BIN=""
+GS_DEV_BUILT_COMMIT=""
   QUEUE_READBACK_DEADLINE_US=$(( $(epoch_microseconds) + QUEUE_READBACK_TIMEOUT_SECONDS * 1000000 ))
   for ((attempt = 0; attempt < QUEUE_READBACK_TIMEOUT_SECONDS; attempt++)); do
     now_us="$(epoch_microseconds)"
@@ -336,6 +369,7 @@ write_state_snapshot() {
     printf 'QUEUE_ACCEPT_CHANGED=0\n'
     printf 'CUPS_BROWSED_CHANGED=0\n'
     printf 'RULE_CREATED=0\n'
+    printf 'GS_DEV_CHANGED=0\n'
     for index in "${!DUPLICATE_QUEUES[@]}"; do
       queue="${DUPLICATE_QUEUES[$index]}"
       snapshot_queue "$queue" "DUPLICATE_${index}"
@@ -474,6 +508,293 @@ duplicate_queue_exists() {
   done
   return 1
 }
+
+gs_dev_meta_value() {
+  local key="$1"
+  local fallback="${2:-}"
+  [[ -r "$GS_DEV_META_FILE" ]] || {
+    printf '%s\n' "$fallback"
+    return
+  }
+  awk -F= -v key="$key" -v fallback="$fallback" '$1 == key { print substr($0, length(key) + 2); found=1; exit } END { if (!found) print fallback }' "$GS_DEV_META_FILE"
+}
+
+gs_dev_file_sha256() {
+  "$SHA256SUM_BIN" "$1" 2>/dev/null | awk '{ print $1; exit }'
+}
+
+gs_dev_diversion_active() {
+  local list_out
+  if [[ -n "$ROOT" ]]; then
+    [[ -e "$GS_DISTRIB_BIN" ]]
+    return
+  fi
+  list_out="$("$DPKG_DIVERT_BIN" --list "$GS_SYSTEM_BIN" 2>/dev/null || true)"
+  grep -Fq "to $GS_DISTRIB_BIN" <<<"$list_out"
+}
+
+gs_dev_binary_has_cups() {
+  local bin="$1" help_out
+  [[ -x "$bin" ]] || return 1
+  help_out="$("$bin" -h 2>/dev/null)" || return 1
+  grep -qw cups <<<"$help_out"
+}
+
+gs_dev_binary_version() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  "$bin" --version 2>/dev/null | awk 'NF { print $1; exit }'
+}
+
+gs_dev_matches() {
+  local expected_sha expected_ver actual_sys_sha actual_dev_sha actual_ver
+  [[ "$GS_DEV_ENABLE" == 1 ]] || return 0
+  [[ -r "$GS_DEV_META_FILE" ]] || return 1
+  [[ -x "$GS_DEV_BIN" && -x "$GS_SYSTEM_BIN" ]] || return 1
+  gs_dev_diversion_active || return 1
+
+  expected_sha="$(gs_dev_meta_value GS_DEV_SHA256)"
+  expected_ver="$(gs_dev_meta_value GS_DEV_VERSION)"
+  [[ -n "$expected_sha" && -n "$expected_ver" ]] || return 1
+
+  actual_dev_sha="$(gs_dev_file_sha256 "$GS_DEV_BIN")"
+  actual_sys_sha="$(gs_dev_file_sha256 "$GS_SYSTEM_BIN")"
+  [[ "$actual_dev_sha" == "$expected_sha" && "$actual_sys_sha" == "$expected_sha" ]] || return 1
+
+  actual_ver="$(gs_dev_binary_version "$GS_SYSTEM_BIN")" || return 1
+  [[ "$actual_ver" == "$expected_ver" ]] || return 1
+  gs_dev_binary_has_cups "$GS_SYSTEM_BIN" || return 1
+}
+
+gs_dev_shadowed_by_usr_local() {
+  [[ -e "$GS_LOCAL_SHADOW_BIN" ]] || return 1
+  local local_real sys_real
+  local_real="$(readlink -f "$GS_LOCAL_SHADOW_BIN" 2>/dev/null || printf '%s' "$GS_LOCAL_SHADOW_BIN")"
+  sys_real="$(readlink -f "$GS_SYSTEM_BIN" 2>/dev/null || printf '%s' "$GS_SYSTEM_BIN")"
+  [[ "$local_real" != "$sys_real" ]]
+}
+
+gs_dev_remote_head() {
+  "$GIT_BIN" ls-remote "$GS_DEV_REPO" "refs/heads/$GS_DEV_BRANCH" 2>/dev/null | awk 'NR == 1 { print $1 }'
+}
+
+gs_dev_prepare_cups_headers() {
+  local cups_dev_dir="$1"
+  local cups_root="$cups_dev_dir/root"
+  local libdir="/lib/x86_64-linux-gnu"
+
+  if [[ -f /usr/include/cups/cups.h && -f /usr/include/cups/raster.h ]] && command -v cups-config >/dev/null 2>&1; then
+    return 0
+  fi
+
+  require_command "$APT_GET_BIN"
+  require_command "$DPKG_DEB_BIN"
+  mkdir -p "$cups_dev_dir" "$cups_root"
+  if [[ ! -f "$cups_root/usr/include/cups/raster.h" || ! -x "$cups_root/usr/bin/cups-config" ]]; then
+    (
+      cd "$cups_dev_dir"
+      rm -f libcups2-dev_*.deb libcupsimage2-dev_*.deb
+      "$APT_GET_BIN" download libcups2-dev libcupsimage2-dev >/dev/null
+      "$DPKG_DEB_BIN" -x libcups2-dev_*.deb "$cups_root"
+      "$DPKG_DEB_BIN" -x libcupsimage2-dev_*.deb "$cups_root"
+    )
+  fi
+
+  [[ -d "$libdir" ]] || libdir="/usr/lib/x86_64-linux-gnu"
+  mkdir -p "$cups_root/usr/lib/x86_64-linux-gnu"
+  [[ -e "$libdir/libcups.so.2" ]] || die "libcups.so.2 não encontrada em $libdir"
+  [[ -e "$libdir/libcupsimage.so.2" ]] || die "libcupsimage.so.2 não encontrada em $libdir"
+  ln -sf "$libdir/libcups.so.2" "$cups_root/usr/lib/x86_64-linux-gnu/libcups.so"
+  ln -sf "$libdir/libcupsimage.so.2" "$cups_root/usr/lib/x86_64-linux-gnu/libcupsimage.so"
+}
+
+gs_dev_build_from_source() {
+  local cups_dev_dir="${GS_DEV_SRC_DIR}.cups-dev"
+  local cups_root="$cups_dev_dir/root"
+  local built_bin commit extra_path extra_cppflags extra_ldflags
+
+  GS_DEV_BUILT_BIN=""
+  GS_DEV_BUILT_COMMIT=""
+
+  if [[ -n "$GS_DEV_PREBUILT_BIN" ]]; then
+    [[ -x "$GS_DEV_PREBUILT_BIN" ]] || die "binário pré-compilado inválido: $GS_DEV_PREBUILT_BIN"
+    GS_DEV_BUILT_BIN="$GS_DEV_PREBUILT_BIN"
+    GS_DEV_BUILT_COMMIT="${GS_DEV_PREBUILT_COMMIT:-prebuilt}"
+    return 0
+  fi
+
+  require_command "$GIT_BIN"
+  require_command autoconf
+  require_command automake
+  require_command autoreconf
+  require_command gcc
+  require_command make
+
+  mkdir -p "$(dirname "$GS_DEV_SRC_DIR")"
+  if [[ -d "$GS_DEV_SRC_DIR/.git" ]]; then
+    "$GIT_BIN" -C "$GS_DEV_SRC_DIR" fetch --depth 1 origin "$GS_DEV_BRANCH"
+    "$GIT_BIN" -C "$GS_DEV_SRC_DIR" checkout -B "$GS_DEV_BRANCH" "origin/$GS_DEV_BRANCH"
+    "$GIT_BIN" -C "$GS_DEV_SRC_DIR" reset --hard "origin/$GS_DEV_BRANCH"
+    "$GIT_BIN" -C "$GS_DEV_SRC_DIR" clean -fdx >/dev/null
+  else
+    rm -rf "$GS_DEV_SRC_DIR"
+    "$GIT_BIN" clone --depth 1 --branch "$GS_DEV_BRANCH" "$GS_DEV_REPO" "$GS_DEV_SRC_DIR"
+  fi
+
+  commit="$("$GIT_BIN" -C "$GS_DEV_SRC_DIR" rev-parse HEAD)"
+  gs_dev_prepare_cups_headers "$cups_dev_dir"
+
+  extra_path="$PATH"
+  extra_cppflags=""
+  extra_ldflags=""
+  if [[ -x "$cups_root/usr/bin/cups-config" ]]; then
+    extra_path="$cups_root/usr/bin:$PATH"
+    extra_cppflags="-I$cups_root/usr/include"
+    extra_ldflags="-L$cups_root/usr/lib/x86_64-linux-gnu"
+  fi
+
+  (
+    cd "$GS_DEV_SRC_DIR"
+    PATH="$extra_path" ./autogen.sh \
+      --without-x \
+      --disable-gtk \
+      --disable-dbus \
+      --without-tesseract \
+      --enable-cups \
+      ${extra_cppflags:+CPPFLAGS="$extra_cppflags"} \
+      ${extra_ldflags:+LDFLAGS="$extra_ldflags"} \
+      CFLAGS="-O2"
+    grep -q 'cups\.dev' Makefile || die "configure do Ghostscript dev não habilitou o dispositivo cups"
+    make -j"$GS_DEV_JOBS" bin/gs
+  )
+
+  built_bin="$GS_DEV_SRC_DIR/bin/gs"
+  [[ -x "$built_bin" ]] || die "compilação do Ghostscript dev não gerou $built_bin"
+  GS_DEV_BUILT_BIN="$built_bin"
+  GS_DEV_BUILT_COMMIT="$commit"
+}
+
+gs_dev_install_binary() {
+  local built_bin="$1"
+  local commit="$2"
+  local version sha tmp_meta
+
+  version="$(gs_dev_binary_version "$built_bin")" || die "não foi possível ler --version de $built_bin"
+  gs_dev_binary_has_cups "$built_bin" || die "binário $built_bin sem suporte ao dispositivo cups"
+  sha="$(gs_dev_file_sha256 "$built_bin")"
+  [[ -n "$sha" ]] || die "não foi possível calcular sha256 de $built_bin"
+
+  write_state_snapshot
+  root_cmd install -D -m 0755 "$built_bin" "$GS_DEV_BIN"
+
+  if ! gs_dev_diversion_active; then
+    if [[ -n "$ROOT" ]]; then
+      if [[ -e "$GS_SYSTEM_BIN" && ! -e "$GS_DISTRIB_BIN" ]]; then
+        root_cmd mv "$GS_SYSTEM_BIN" "$GS_DISTRIB_BIN"
+      fi
+    else
+      require_command "$DPKG_DIVERT_BIN"
+      root_cmd "$DPKG_DIVERT_BIN" --local --rename --divert "$GS_DISTRIB_BIN" --add "$GS_SYSTEM_BIN"
+    fi
+  fi
+
+  root_cmd install -D -m 0755 "$GS_DEV_BIN" "$GS_SYSTEM_BIN"
+
+  tmp_meta="$(mktemp)"
+  {
+    printf 'GS_DEV_REPO=%s\n' "$GS_DEV_REPO"
+    printf 'GS_DEV_BRANCH=%s\n' "$GS_DEV_BRANCH"
+    printf 'GS_DEV_COMMIT=%s\n' "$commit"
+    printf 'GS_DEV_VERSION=%s\n' "$version"
+    printf 'GS_DEV_SHA256=%s\n' "$sha"
+  } >"$tmp_meta"
+  root_cmd install -D -m 0644 "$tmp_meta" "$GS_DEV_META_FILE"
+  rm -f "$tmp_meta"
+
+  state_update GS_DEV_CHANGED 1
+  gs_dev_matches || die "instalação do Ghostscript dev não pôde ser verificada em $GS_SYSTEM_BIN"
+}
+
+ensure_gs_dev() {
+  local version short_commit
+  if [[ "$GS_DEV_ENABLE" != 1 ]]; then
+    already "Ghostscript dev desabilitado por CANON_PRINTER_GS_DEV_ENABLE=0"
+    return 0
+  fi
+
+  if gs_dev_matches && [[ "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]]; then
+    version="$(gs_dev_meta_value GS_DEV_VERSION)"
+    short_commit="$(gs_dev_meta_value GS_DEV_COMMIT)"
+    short_commit="${short_commit:0:10}"
+    already "Ghostscript dev padrão ($version @ $short_commit)"
+    return 0
+  fi
+
+  gs_dev_build_from_source
+  gs_dev_install_binary "$GS_DEV_BUILT_BIN" "$GS_DEV_BUILT_COMMIT"
+  version="$(gs_dev_meta_value GS_DEV_VERSION)"
+  short_commit="${GS_DEV_BUILT_COMMIT:0:10}"
+  applied "Ghostscript dev padrão ($version @ $short_commit, suporte cups)"
+}
+
+do_update_gs() {
+  local current_commit remote_commit version short_commit
+  validate_timeouts
+  require_command "$SHA256SUM_BIN"
+
+  if [[ "$GS_DEV_ENABLE" != 1 ]]; then
+    already "Ghostscript dev desabilitado por CANON_PRINTER_GS_DEV_ENABLE=0"
+    return 0
+  fi
+
+  if [[ -z "$GS_DEV_PREBUILT_BIN" ]]; then
+    require_command "$GIT_BIN"
+    remote_commit="$(gs_dev_remote_head)"
+    [[ -n "$remote_commit" ]] || die "não foi possível consultar $GS_DEV_REPO ($GS_DEV_BRANCH)"
+    current_commit="$(gs_dev_meta_value GS_DEV_COMMIT)"
+    if gs_dev_matches && [[ "$current_commit" == "$remote_commit" && "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]]; then
+      version="$(gs_dev_meta_value GS_DEV_VERSION)"
+      already "Ghostscript dev já está no commit mais recente ($version @ ${remote_commit:0:10})"
+      return 0
+    fi
+  fi
+
+  gs_dev_build_from_source
+  gs_dev_install_binary "$GS_DEV_BUILT_BIN" "$GS_DEV_BUILT_COMMIT"
+  version="$(gs_dev_meta_value GS_DEV_VERSION)"
+  short_commit="${GS_DEV_BUILT_COMMIT:0:10}"
+  applied "Ghostscript dev atualizado para $version @ $short_commit (suporte cups)"
+}
+
+restore_gs_dev() {
+  local expected_sha actual_sys_sha
+  [[ "$(state_value GS_DEV_CHANGED 0)" == 1 ]] || return 0
+
+  expected_sha="$(gs_dev_meta_value GS_DEV_SHA256)"
+  if [[ -e "$GS_SYSTEM_BIN" && -n "$expected_sha" ]]; then
+    actual_sys_sha="$(gs_dev_file_sha256 "$GS_SYSTEM_BIN")"
+    if [[ "$actual_sys_sha" != "$expected_sha" ]]; then
+      warn "$GS_SYSTEM_BIN mudou após enable, mantido"
+      return 0
+    fi
+  fi
+
+  if gs_dev_diversion_active; then
+    root_cmd rm -f "$GS_SYSTEM_BIN"
+    if [[ -n "$ROOT" ]]; then
+      [[ ! -e "$GS_DISTRIB_BIN" ]] || root_cmd mv "$GS_DISTRIB_BIN" "$GS_SYSTEM_BIN"
+    else
+      require_command "$DPKG_DIVERT_BIN"
+      root_cmd "$DPKG_DIVERT_BIN" --local --rename --remove "$GS_SYSTEM_BIN"
+    fi
+    removed "Ghostscript dev padrão (restaurado gs da distribuição)"
+  elif [[ -e "$GS_DEV_BIN" ]]; then
+    removed "binário gerenciado Ghostscript dev"
+  fi
+
+  root_cmd rm -f "$GS_DEV_BIN" "$GS_DEV_META_FILE"
+  root_cmd rmdir "$GS_DEV_PREFIX/bin" "$GS_DEV_PREFIX" 2>/dev/null || true
+}
 report_discovered_destinations() {
   local available queue
   available="$(run_lpstat -e 2>/dev/null)" || return 0
@@ -529,6 +850,21 @@ do_status() {
   else
     report ok "filas CUPS duplicadas ausentes"
   fi
+  if [[ "$GS_DEV_ENABLE" == 1 ]]; then
+    if gs_dev_matches; then
+      local gs_ver gs_commit
+      gs_ver="$(gs_dev_meta_value GS_DEV_VERSION)"
+      gs_commit="$(gs_dev_meta_value GS_DEV_COMMIT)"
+      report ok "Ghostscript dev padrão ($gs_ver @ ${gs_commit:0:10}, suporte cups)"
+    else
+      local current_gs_ver
+      current_gs_ver="$(gs_dev_binary_version "$GS_SYSTEM_BIN" || printf 'ausente')"
+      report faltando "Ghostscript dev padrão" "atual em $GS_SYSTEM_BIN: $current_gs_ver (esperado build dev gerenciado com suporte cups)"
+    fi
+    if gs_dev_shadowed_by_usr_local; then
+      report faltando "PATH do Ghostscript" "$GS_LOCAL_SHADOW_BIN sobrescreve $GS_SYSTEM_BIN"
+    fi
+  fi
   report_discovered_destinations
 
   return "$STATUS_FAIL"
@@ -543,6 +879,7 @@ do_enable() {
   require_command "$CUPSACCEPT_BIN"
   require_command "$SYSTEMCTL_BIN"
   require_command "$UDEVADM_BIN"
+  require_command "$SHA256SUM_BIN"
 
   ensure_queue
   ensure_default_printer
@@ -550,6 +887,7 @@ do_enable() {
   ensure_cups_browsed_disabled
   ensure_udev_rule
   remove_duplicate_queues
+  ensure_gs_dev
   do_status
 }
 
@@ -705,7 +1043,8 @@ do_disable() {
   restore_queue_readiness
   restore_cups_browsed
   remove_udev_rule
-  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
+  restore_gs_dev
+  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
   for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")"; done
 }
 
@@ -713,6 +1052,7 @@ main() {
   case "${1:-help}" in
     status) do_status ;;
     enable) do_enable ;;
+    update-gs) do_update_gs ;;
     disable) do_disable ;;
     help|-h|--help) usage ;;
     *) usage >&2; exit 2 ;;
