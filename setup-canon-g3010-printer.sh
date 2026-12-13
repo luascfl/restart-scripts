@@ -557,13 +557,11 @@ gs_dev_file_sha256() {
 }
 
 gs_dev_diversion_active() {
-  local list_out
   if [[ -n "$ROOT" ]]; then
     [[ -e "$GS_DISTRIB_BIN" ]]
     return
   fi
-  list_out="$("$DPKG_DIVERT_BIN" --list "$GS_SYSTEM_BIN" 2>/dev/null || true)"
-  grep -Fq "to $GS_DISTRIB_BIN" <<<"$list_out"
+  [[ "$(LC_ALL=C "$DPKG_DIVERT_BIN" --truename "$GS_SYSTEM_BIN" 2>/dev/null || true)" == "$GS_DISTRIB_BIN" ]]
 }
 
 gs_dev_binary_has_cups() {
