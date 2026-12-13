@@ -5,12 +5,19 @@ set -euo pipefail
 SCRIPT_NAME="$(basename "$0")"
 ROOT="${CANON_PRINTER_ROOT:-}"
 PRINTER_NAME="${CANON_PRINTER_NAME:-G3010}"
-PRINTER_URI="${CANON_PRINTER_URI:-ipps://192.168.0.27:631/ipp/print}"
+PRINTER_URI_EXPLICIT=0
+if [[ -n "${CANON_PRINTER_URI:-}" ]]; then
+  PRINTER_URI_EXPLICIT=1
+fi
+DEFAULT_WIFI_IP="${CANON_PRINTER_DEFAULT_WIFI_IP:-192.168.0.27}"
+PRINTER_URI="${CANON_PRINTER_URI:-ipps://${DEFAULT_WIFI_IP}:631/ipp/print}"
 PRINTER_MAC="${CANON_PRINTER_MAC:-34:9f:7b:81:4e:f4}"
 MDNS_FILTER_ENABLE="${CANON_PRINTER_MDNS_FILTER_ENABLE:-1}"
 MDNS_NFT_FILE="$ROOT/etc/lubuntu-optimize/canon-g3010-mdns-filter.nft"
 MDNS_SERVICE_NAME="canon-g3010-mdns-filter.service"
 MDNS_SERVICE_FILE="$ROOT/etc/systemd/system/$MDNS_SERVICE_NAME"
+NM_DISPATCHER_DIR="$ROOT/etc/NetworkManager/dispatcher.d"
+NM_DISPATCHER_FILE="$NM_DISPATCHER_DIR/90-canon-g3010-route"
 USB_VENDOR_ID="${CANON_PRINTER_USB_VENDOR_ID:-04a9}"
 USB_PRODUCT_ID="${CANON_PRINTER_USB_PRODUCT_ID:-183b}"
 USB_PRODUCT_HEX="${USB_VENDOR_ID#0}/${USB_PRODUCT_ID#0}"
@@ -37,6 +44,7 @@ STATE_DIR="${CANON_PRINTER_STATE_DIR:-$ROOT/var/lib/lubuntu-optimize}"
 STATE_FILE="$STATE_DIR/canon-g3010-printer.state"
 STATE_RULE_FILE="$STATE_DIR/canon-g3010-previous.rules"
 WIFI_PPD_CACHE_FILE="$STATE_DIR/${PRINTER_NAME}.wifi.ppd"
+WIFI_IP_CACHE_FILE="$STATE_DIR/canon-g3010-wifi.ip"
 GS_DEV_META_FILE="$STATE_DIR/ghostscript-dev.meta"
 
 GS_DEV_ENABLE="${CANON_PRINTER_GS_DEV_ENABLE:-1}"
@@ -69,6 +77,8 @@ CUPSREJECT_BIN="${CANON_PRINTER_CUPSREJECT_BIN:-cupsreject}"
 SYSTEMCTL_BIN="${CANON_PRINTER_SYSTEMCTL_BIN:-systemctl}"
 UDEVADM_BIN="${CANON_PRINTER_UDEVADM_BIN:-udevadm}"
 NFT_BIN="${CANON_PRINTER_NFT_BIN:-/usr/sbin/nft}"
+IP_BIN="${CANON_PRINTER_IP_BIN:-/usr/sbin/ip}"
+ARP_SCAN_BIN="${CANON_PRINTER_ARP_SCAN_BIN:-/usr/sbin/arp-scan}"
 SUDO_BIN="${CANON_PRINTER_SUDO_BIN:-sudo}"
 PYTHON_BIN="${CANON_PRINTER_PYTHON_BIN:-python3}"
 DPKG_DIVERT_BIN="${CANON_PRINTER_DPKG_DIVERT_BIN:-dpkg-divert}"
@@ -248,12 +258,25 @@ WantedBy=multi-user.target
 EOF
 }
 
+gen_nm_dispatcher() {
+  cat <<EOF
+#!/usr/bin/env bash
+# Managed by setup-canon-g3010-printer.sh.
+# Re-resolve Canon $PRINTER_NAME Wi-Fi IP by MAC when network comes up or DHCP changes.
+case "\${2:-}" in
+  up|dhcp4-change)
+    /usr/bin/systemctl --no-block start $ROUTE_SERVICE_NAME
+    ;;
+esac
+EOF
+}
+
 gen_route_service() {
   cat <<EOF
 [Unit]
 Description=Route Canon $PRINTER_NAME CUPS queue between USB (primary) and Wi-Fi IPPS (fallback)
-After=cups.service avahi-daemon.service
-Wants=cups.service
+After=cups.service avahi-daemon.service network-online.target
+Wants=cups.service network-online.target
 
 [Service]
 Type=oneshot
@@ -269,13 +292,17 @@ gen_route_helper() {
 #!/usr/bin/env bash
 # Managed by setup-canon-g3010-printer.sh.
 # Routes the Canon $PRINTER_NAME CUPS queue to driverless IPP Everywhere over USB
-# (via legacy-printer-app on localhost:$USB_APP_PORT) when connected, or Wi-Fi IPPS otherwise.
+# (via legacy-printer-app on localhost:$USB_APP_PORT) when connected, or Wi-Fi IPPS
+# (auto-discovering the printer IP by MAC $PRINTER_MAC) otherwise.
 set -euo pipefail
 
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 readonly PRINTER_NAME="$PRINTER_NAME"
-readonly WIFI_URI="$PRINTER_URI"
+readonly WIFI_URI_EXPLICIT="$PRINTER_URI_EXPLICIT"
+readonly DEFAULT_WIFI_URI="$PRINTER_URI"
+readonly DEFAULT_WIFI_IP="$DEFAULT_WIFI_IP"
+readonly PRINTER_MAC="\${CANON_ROUTE_PRINTER_MAC:-$PRINTER_MAC}"
 readonly USB_VENDOR_ID="$USB_VENDOR_ID"
 readonly USB_PRODUCT_ID="$USB_PRODUCT_ID"
 readonly USB_APP_QUEUE_NAME="$USB_APP_QUEUE_NAME"
@@ -287,10 +314,14 @@ readonly USB_SYSFS_DIR="\${CANON_ROUTE_USB_SYSFS_DIR:-/sys/bus/usb/devices}"
 readonly USB_PPD_FILE="\${CANON_ROUTE_USB_PPD_FILE:-/usr/share/ppd/canong3010.ppd}"
 readonly CNIJBE2_BIN="\${CANON_ROUTE_CNIJBE2_BIN:-/usr/lib/cups/backend/cnijbe2}"
 readonly LPA_BIN="\${CANON_ROUTE_LPA_BIN:-/usr/sbin/legacy-printer-app}"
+readonly IP_BIN="\${CANON_ROUTE_IP_BIN:-/usr/sbin/ip}"
+readonly ARP_SCAN_BIN="\${CANON_ROUTE_ARP_SCAN_BIN:-/usr/sbin/arp-scan}"
+readonly SKIP_TCP_PROBE="\${CANON_ROUTE_SKIP_TCP_PROBE:-0}"
 readonly STATE_DIR="\${CANON_ROUTE_STATE_DIR:-/var/lib/lubuntu-optimize}"
 readonly CUPS_PPD_FILE="\${CANON_ROUTE_CUPS_PPD_FILE:-/etc/cups/ppd/\${PRINTER_NAME}.ppd}"
 readonly MANAGED_PPD_FILE="\$STATE_DIR/\${PRINTER_NAME}.managed.ppd"
 readonly WIFI_PPD_CACHE_FILE="\$STATE_DIR/\${PRINTER_NAME}.wifi.ppd"
+readonly WIFI_IP_CACHE_FILE="\$STATE_DIR/canon-g3010-wifi.ip"
 readonly LOCK_DIR="\${CANON_ROUTE_LOCK_DIR:-/run/lock}"
 readonly LOCK_FILE="\$LOCK_DIR/canon-g3010-route.lock"
 readonly PENDING_FILE="\$LOCK_DIR/canon-g3010-route.pending"
@@ -330,6 +361,79 @@ detect_usb_uri() {
     fi
   done
   return 1
+}
+
+ipp_port_reachable() {
+  local ip="\$1"
+  [[ "\$SKIP_TCP_PROBE" == 1 ]] && return 0
+  timeout 2 bash -c 'exec 3<>"/dev/tcp/\$1/631"' _ "\$ip" 2>/dev/null
+}
+
+lookup_ip_from_neigh() {
+  local mac_lower="\${PRINTER_MAC,,}"
+  [[ -x "\$IP_BIN" ]] || return 1
+  "\$IP_BIN" -4 neigh show 2>/dev/null | awk -v mac="\$mac_lower" '
+    {
+      if (\$NF == "FAILED") next
+      for (i = 1; i < NF; i++) {
+        if (\$i == "lladdr" && tolower(\$(i + 1)) == mac) {
+          print \$1
+          exit
+        }
+      }
+    }
+  '
+}
+
+lookup_ip_from_arpscan() {
+  local mac_lower="\${PRINTER_MAC,,}" iface=""
+  [[ -x "\$ARP_SCAN_BIN" && -x "\$IP_BIN" ]] || return 1
+  iface="\$("\$IP_BIN" -4 route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i < NF; i++) if (\$i == "dev") { print \$(i + 1); exit } }')"
+  [[ -n "\$iface" ]] || return 1
+  timeout 8 "\$ARP_SCAN_BIN" --interface="\$iface" --localnet --quiet --plain --retry=1 --timeout=300 2>/dev/null | awk -v mac="\$mac_lower" '
+    tolower(\$2) == mac { print \$1; exit }
+  '
+}
+
+save_wifi_ip_cache() {
+  local ip="\$1" tmp
+  mkdir -p "\$STATE_DIR"
+  tmp="\$(mktemp "\$STATE_DIR/.canon-g3010-wifi.ip.XXXXXX")"
+  printf '%s\n' "\$ip" >"\$tmp"
+  chmod 0644 "\$tmp"
+  mv -f "\$tmp" "\$WIFI_IP_CACHE_FILE"
+}
+
+resolve_wifi_uri() {
+  local ip="" cached_ip=""
+  if [[ "\$WIFI_URI_EXPLICIT" == 1 ]]; then
+    printf '%s\n' "\$DEFAULT_WIFI_URI"
+    return 0
+  fi
+
+  ip="\$(lookup_ip_from_neigh || true)"
+  if [[ -n "\$ip" ]] && ipp_port_reachable "\$ip"; then
+    save_wifi_ip_cache "\$ip"
+    printf 'ipps://%s:631/ipp/print\n' "\$ip"
+    return 0
+  fi
+
+  ip="\$(lookup_ip_from_arpscan || true)"
+  if [[ -n "\$ip" ]]; then
+    save_wifi_ip_cache "\$ip"
+    printf 'ipps://%s:631/ipp/print\n' "\$ip"
+    return 0
+  fi
+
+  if [[ -r "\$WIFI_IP_CACHE_FILE" ]]; then
+    cached_ip="\$(tr -d '[:space:]' <"\$WIFI_IP_CACHE_FILE" 2>/dev/null || true)"
+    if [[ "\$cached_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}\$ ]]; then
+      printf 'ipps://%s:631/ipp/print\n' "\$cached_ip"
+      return 0
+    fi
+  fi
+
+  printf 'ipps://%s:631/ipp/print\n' "\$DEFAULT_WIFI_IP"
 }
 
 current_queue_uri() {
@@ -383,12 +487,12 @@ ensure_usb_app_ready() {
 }
 
 apply_route() {
-  local current_uri usb_uri
+  local current_uri usb_uri wifi_uri
 
   LC_ALL=C "\$LPSTAT_BIN" -p "\$PRINTER_NAME" >/dev/null 2>&1 || return 0
   current_uri="\$(current_queue_uri || true)"
 
-  if [[ "\$current_uri" == "\$WIFI_URI" && ! -r "\$WIFI_PPD_CACHE_FILE" ]]; then
+  if [[ "\$current_uri" == ipps://*:631/ipp/print && ! -r "\$WIFI_PPD_CACHE_FILE" ]]; then
     cache_wifi_ppd
   fi
 
@@ -403,14 +507,15 @@ apply_route() {
     "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
     sync_managed_ppd
   else
-    if [[ "\$current_uri" != "\$WIFI_URI" ]]; then
+    wifi_uri="\$(resolve_wifi_uri)"
+    if [[ "\$current_uri" != "\$wifi_uri" ]]; then
       wait_until_idle || return 0
-      if "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere 2>/dev/null; then
+      if "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$wifi_uri" -m everywhere 2>/dev/null; then
         cache_wifi_ppd
       elif [[ -r "\$WIFI_PPD_CACHE_FILE" ]]; then
-        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -P "\$WIFI_PPD_CACHE_FILE"
+        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$wifi_uri" -P "\$WIFI_PPD_CACHE_FILE"
       else
-        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere
+        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$wifi_uri" -m everywhere
         cache_wifi_ppd
       fi
       "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
@@ -526,6 +631,42 @@ detect_usb_uri() {
   return 1
 }
 
+resolve_wifi_uri() {
+  local mac_lower="${PRINTER_MAC,,}" ip="" cached_ip=""
+  if [[ "$PRINTER_URI_EXPLICIT" == 1 ]]; then
+    printf '%s\n' "$PRINTER_URI"
+    return 0
+  fi
+
+  if [[ -x "$IP_BIN" ]]; then
+    ip="$("$IP_BIN" -4 neigh show 2>/dev/null | awk -v mac="$mac_lower" '
+      {
+        if ($NF == "FAILED") next
+        for (i = 1; i < NF; i++) {
+          if ($i == "lladdr" && tolower($(i + 1)) == mac) {
+            print $1
+            exit
+          }
+        }
+      }
+    ')"
+  fi
+  if [[ -n "$ip" ]]; then
+    printf 'ipps://%s:631/ipp/print\n' "$ip"
+    return 0
+  fi
+
+  if [[ -r "$WIFI_IP_CACHE_FILE" ]]; then
+    cached_ip="$(tr -d '[:space:]' <"$WIFI_IP_CACHE_FILE" 2>/dev/null || true)"
+    if [[ "$cached_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf 'ipps://%s:631/ipp/print\n' "$cached_ip"
+      return 0
+    fi
+  fi
+
+  printf '%s\n' "$PRINTER_URI"
+}
+
 can_use_usb_route() {
   [[ -x "$LPA_BIN" && -r "$USB_PPD_FILE" && -x "$CNIJBE2_BIN" ]]
 }
@@ -538,14 +679,14 @@ refresh_desired_route() {
     DESIRED_USB_DEVICE_URI="$usb_uri"
   else
     DESIRED_ROUTE_MODE="wifi"
-    DESIRED_ROUTE_URI="$PRINTER_URI"
+    DESIRED_ROUTE_URI="$(resolve_wifi_uri)"
     DESIRED_USB_DEVICE_URI=""
   fi
 }
 
 is_managed_queue_uri() {
   local uri="$1"
-  [[ "$uri" == "$PRINTER_URI" || "$uri" == "$USB_IPP_URI" || "$uri" == "ipps://814EF4000000.local:631/ipp/print" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
+  [[ "$uri" == "$PRINTER_URI" || "$uri" == "$USB_IPP_URI" || "$uri" == "ipps://814EF4000000.local:631/ipp/print" || "$uri" == cnijbe2://Canon/\?port=usb* || "$uri" =~ ^ipps://([0-9]{1,3}\.){3}[0-9]{1,3}:631/ipp/print$ ]]
 }
 
 queue_matches() {
@@ -951,7 +1092,7 @@ cache_wifi_ppd_if_current() {
   local current_uri current_ppd
   current_uri="$(queue_uri "$PRINTER_NAME" || true)"
   current_ppd="$(queue_ppd_file "$PRINTER_NAME")"
-  if [[ "$current_uri" == "$PRINTER_URI" ]] && root_cmd test -r "$current_ppd"; then
+  if [[ "$current_uri" == ipps://*:631/ipp/print ]] && root_cmd test -r "$current_ppd"; then
     root_cmd install -D -m 0600 "$current_ppd" "$WIFI_PPD_CACHE_FILE"
   fi
 }
@@ -1120,6 +1261,20 @@ ensure_route_automation() {
     root_cmd "$SYSTEMCTL_BIN" enable "$ROUTE_SERVICE_NAME"
     state_update ROUTE_INSTALLED 1
     applied "serviço $ROUTE_SERVICE_NAME habilitado"
+  fi
+
+  if [[ -d "$NM_DISPATCHER_DIR" ]]; then
+    if [[ -f "$NM_DISPATCHER_FILE" && -x "$NM_DISPATCHER_FILE" ]] && gen_nm_dispatcher | cmp -s - "$NM_DISPATCHER_FILE"; then
+      already "hook NetworkManager Canon ($NM_DISPATCHER_FILE)"
+    else
+      write_state_snapshot
+      tmp="$(mktemp)"
+      gen_nm_dispatcher >"$tmp"
+      root_cmd install -D -m 0755 "$tmp" "$NM_DISPATCHER_FILE"
+      rm -f "$tmp"
+      state_update ROUTE_INSTALLED 1
+      applied "hook NetworkManager para atualizar IP pelo MAC ($NM_DISPATCHER_FILE)"
+    fi
   fi
 }
 
@@ -1523,6 +1678,13 @@ do_status() {
   else
     report faltando "serviço $ROUTE_SERVICE_NAME" "$ROUTE_SERVICE_FILE ausente, diferente ou desabilitado"
   fi
+  if [[ -d "$NM_DISPATCHER_DIR" ]]; then
+    if [[ -f "$NM_DISPATCHER_FILE" && -x "$NM_DISPATCHER_FILE" ]] && gen_nm_dispatcher | cmp -s - "$NM_DISPATCHER_FILE"; then
+      report ok "hook NetworkManager Canon ($NM_DISPATCHER_FILE)"
+    else
+      report faltando "hook NetworkManager Canon" "$NM_DISPATCHER_FILE ausente ou diferente"
+    fi
+  fi
   if [[ "$MDNS_FILTER_ENABLE" == 1 ]]; then
     if mdns_nft_matches && mdns_service_matches && mdns_service_enabled && mdns_service_active; then
       report ok "filtro mDNS local Canon ($PRINTER_MAC)"
@@ -1754,6 +1916,15 @@ remove_route_automation() {
     fi
   fi
 
+  if [[ -e "$NM_DISPATCHER_FILE" ]]; then
+    if gen_nm_dispatcher | cmp -s - "$NM_DISPATCHER_FILE"; then
+      root_cmd rm -f "$NM_DISPATCHER_FILE"
+      removed "hook NetworkManager Canon ($NM_DISPATCHER_FILE)"
+    else
+      warn "$NM_DISPATCHER_FILE mudou após enable, mantido"
+    fi
+  fi
+
   root_cmd rm -rf "$USB_APP_SPOOL_DIR" "$USB_APP_STATE_DIR"
 }
 
@@ -1782,7 +1953,7 @@ do_disable() {
   restore_queue_readiness
   restore_cups_browsed
   restore_gs_dev
-  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$WIFI_PPD_CACHE_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
+  root_cmd rm -f "$STATE_FILE" "$STATE_RULE_FILE" "$GS_DEV_META_FILE" "$WIFI_PPD_CACHE_FILE" "$WIFI_IP_CACHE_FILE" "$(state_ppd_file "$PRINTER_NAME")" "$(state_ppd_file "${PRINTER_NAME}.managed")"
   for index in "${!DUPLICATE_QUEUES[@]}"; do root_cmd rm -f "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}")" "$(state_ppd_file "${DUPLICATE_QUEUES[$index]}.managed")"; done
 }
 
