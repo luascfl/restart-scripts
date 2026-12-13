@@ -60,8 +60,8 @@ validate_timeouts() {
 }
 
 epoch_microseconds() {
-  local timestamp="$EPOCHREALTIME"
-  printf '%s%06d' "${timestamp%.*}" "$((10#${timestamp#*.}))"
+  local timestamp="${EPOCHREALTIME//[^0-9]/}"
+  printf '%s' "$timestamp"
 }
 
 format_seconds() {
