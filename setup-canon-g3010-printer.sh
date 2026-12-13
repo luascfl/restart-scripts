@@ -61,12 +61,11 @@ STATUS_FAIL=0
 
 usage() {
   cat <<EOF
-Uso: $SCRIPT_NAME status|enable|update-gs|disable
+Uso: $SCRIPT_NAME status|enable|disable
 
-status     confere a fila Canon única, a regra udev, cups-browsed e o Ghostscript dev padrão sem alterar o host
-enable     mantém apenas $PRINTER_NAME em $PRINTER_URI e define o Ghostscript em desenvolvimento ($GS_DEV_BRANCH) como padrão
-update-gs  atualiza o Ghostscript em desenvolvimento se houver commit mais novo em $GS_DEV_REPO ($GS_DEV_BRANCH)
-disable    restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
+status   confere a fila Canon única, a regra udev, cups-browsed e o Ghostscript dev padrão sem alterar o host
+enable   mantém apenas $PRINTER_NAME em $PRINTER_URI e instala/atualiza o Ghostscript em desenvolvimento ($GS_DEV_BRANCH) como padrão
+disable  restaura somente as mudanças ainda reconhecidas como feitas pelo último enable
 EOF
 }
 
@@ -234,8 +233,6 @@ wait_for_queue_match() {
   local attempt now_us remaining_us sleep_us
 
   QUEUE_LAST_URI=""
-GS_DEV_BUILT_BIN=""
-GS_DEV_BUILT_COMMIT=""
   QUEUE_READBACK_DEADLINE_US=$(( $(epoch_microseconds) + QUEUE_READBACK_TIMEOUT_SECONDS * 1000000 ))
   for ((attempt = 0; attempt < QUEUE_READBACK_TIMEOUT_SECONDS; attempt++)); do
     now_us="$(epoch_microseconds)"
@@ -632,7 +629,18 @@ gs_dev_build_from_source() {
 
   mkdir -p "$(dirname "$GS_DEV_SRC_DIR")"
   if [[ -d "$GS_DEV_SRC_DIR/.git" ]]; then
+    local current_head target_head
     "$GIT_BIN" -C "$GS_DEV_SRC_DIR" fetch --depth 1 origin "$GS_DEV_BRANCH"
+    current_head="$("$GIT_BIN" -C "$GS_DEV_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+    target_head="$("$GIT_BIN" -C "$GS_DEV_SRC_DIR" rev-parse "origin/$GS_DEV_BRANCH")"
+    if [[ "$current_head" == "$target_head" && "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]] &&
+      "$GIT_BIN" -C "$GS_DEV_SRC_DIR" diff --quiet &&
+      "$GIT_BIN" -C "$GS_DEV_SRC_DIR" diff --cached --quiet &&
+      gs_dev_binary_has_cups "$GS_DEV_SRC_DIR/bin/gs"; then
+      GS_DEV_BUILT_BIN="$GS_DEV_SRC_DIR/bin/gs"
+      GS_DEV_BUILT_COMMIT="$target_head"
+      return 0
+    fi
     "$GIT_BIN" -C "$GS_DEV_SRC_DIR" checkout -B "$GS_DEV_BRANCH" "origin/$GS_DEV_BRANCH"
     "$GIT_BIN" -C "$GS_DEV_SRC_DIR" reset --hard "origin/$GS_DEV_BRANCH"
     "$GIT_BIN" -C "$GS_DEV_SRC_DIR" clean -fdx >/dev/null
@@ -716,46 +724,40 @@ gs_dev_install_binary() {
 }
 
 ensure_gs_dev() {
-  local version short_commit
+  local version current_commit remote_commit short_commit prebuilt_sha expected_sha was_installed=0
   if [[ "$GS_DEV_ENABLE" != 1 ]]; then
     already "Ghostscript dev desabilitado por CANON_PRINTER_GS_DEV_ENABLE=0"
     return 0
   fi
 
-  if gs_dev_matches && [[ "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]]; then
+  if gs_dev_matches; then
+    was_installed=1
     version="$(gs_dev_meta_value GS_DEV_VERSION)"
-    short_commit="$(gs_dev_meta_value GS_DEV_COMMIT)"
-    short_commit="${short_commit:0:10}"
-    already "Ghostscript dev padrão ($version @ $short_commit)"
-    return 0
-  fi
-
-  gs_dev_build_from_source
-  gs_dev_install_binary "$GS_DEV_BUILT_BIN" "$GS_DEV_BUILT_COMMIT"
-  version="$(gs_dev_meta_value GS_DEV_VERSION)"
-  short_commit="${GS_DEV_BUILT_COMMIT:0:10}"
-  applied "Ghostscript dev padrão ($version @ $short_commit, suporte cups)"
-}
-
-do_update_gs() {
-  local current_commit remote_commit version short_commit
-  validate_timeouts
-  require_command "$SHA256SUM_BIN"
-
-  if [[ "$GS_DEV_ENABLE" != 1 ]]; then
-    already "Ghostscript dev desabilitado por CANON_PRINTER_GS_DEV_ENABLE=0"
-    return 0
-  fi
-
-  if [[ -z "$GS_DEV_PREBUILT_BIN" ]]; then
-    require_command "$GIT_BIN"
-    remote_commit="$(gs_dev_remote_head)"
-    [[ -n "$remote_commit" ]] || die "não foi possível consultar $GS_DEV_REPO ($GS_DEV_BRANCH)"
     current_commit="$(gs_dev_meta_value GS_DEV_COMMIT)"
-    if gs_dev_matches && [[ "$current_commit" == "$remote_commit" && "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]]; then
-      version="$(gs_dev_meta_value GS_DEV_VERSION)"
-      already "Ghostscript dev já está no commit mais recente ($version @ ${remote_commit:0:10})"
-      return 0
+    short_commit="${current_commit:0:10}"
+    if [[ "${CANON_PRINTER_GS_FORCE_UPDATE:-0}" != 1 ]]; then
+      if [[ -n "$GS_DEV_PREBUILT_BIN" ]]; then
+        [[ -x "$GS_DEV_PREBUILT_BIN" ]] || die "binário pré-compilado inválido: $GS_DEV_PREBUILT_BIN"
+        expected_sha="$(gs_dev_meta_value GS_DEV_SHA256)"
+        prebuilt_sha="$(gs_dev_file_sha256 "$GS_DEV_PREBUILT_BIN")"
+        if [[ -n "$prebuilt_sha" && "$prebuilt_sha" == "$expected_sha" ]]; then
+          already "Ghostscript dev padrão ($version @ $short_commit)"
+          return 0
+        fi
+      else
+        remote_commit=""
+        if command -v "$GIT_BIN" >/dev/null 2>&1; then
+          remote_commit="$(gs_dev_remote_head || true)"
+        fi
+        if [[ -n "$remote_commit" && "$current_commit" == "$remote_commit" ]]; then
+          already "Ghostscript dev padrão ($version @ $short_commit)"
+          return 0
+        elif [[ -z "$remote_commit" ]]; then
+          warn "não foi possível consultar $GS_DEV_REPO ($GS_DEV_BRANCH); mantendo Ghostscript dev instalado ($version @ $short_commit)"
+          already "Ghostscript dev padrão ($version @ $short_commit)"
+          return 0
+        fi
+      fi
     fi
   fi
 
@@ -763,7 +765,11 @@ do_update_gs() {
   gs_dev_install_binary "$GS_DEV_BUILT_BIN" "$GS_DEV_BUILT_COMMIT"
   version="$(gs_dev_meta_value GS_DEV_VERSION)"
   short_commit="${GS_DEV_BUILT_COMMIT:0:10}"
-  applied "Ghostscript dev atualizado para $version @ $short_commit (suporte cups)"
+  if [[ "$was_installed" == 1 ]]; then
+    applied "Ghostscript dev padrão atualizado ($version @ $short_commit, suporte cups)"
+  else
+    applied "Ghostscript dev padrão ($version @ $short_commit, suporte cups)"
+  fi
 }
 
 restore_gs_dev() {
@@ -1052,7 +1058,6 @@ main() {
   case "${1:-help}" in
     status) do_status ;;
     enable) do_enable ;;
-    update-gs) do_update_gs ;;
     disable) do_disable ;;
     help|-h|--help) usage ;;
     *) usage >&2; exit 2 ;;
