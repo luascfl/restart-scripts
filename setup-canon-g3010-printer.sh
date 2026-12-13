@@ -282,8 +282,9 @@ gen_usb_app_filter() {
 #!/usr/bin/env bash
 # Managed by setup-canon-g3010-printer.sh.
 # Maps zero-margin IPP borderless jobs to Canon's *.bl page size keywords
-# and promotes plain-paper High quality jobs to MediaType=matte (PhotographicMatte)
-# so Canon's rastertocanonij performs genuine multi-pass high-quality printing over USB.
+# and promotes plain-paper High quality jobs to MediaType=matte (borderless)
+# or MediaType=highres (bordered) so Canon's rastertocanonij performs genuine
+# high-quality printing over USB.
 set -euo pipefail
 
 job_id="$1"
@@ -293,7 +294,9 @@ copies="$4"
 opts="$5"
 shift 5
 
+is_borderless=0
 if [[ "$opts" == *"media-bottom-margin=0"* && "$opts" == *"media-top-margin=0"* && "$opts" == *"media-left-margin=0"* && "$opts" == *"media-right-margin=0"* ]]; then
+  is_borderless=1
   bl_size=""
   case "$opts" in
     *iso_a4_210x297mm*) bl_size="A4.bl" ;;
@@ -309,13 +312,19 @@ if [[ "$opts" == *"media-bottom-margin=0"* && "$opts" == *"media-top-margin=0"* 
   if [[ -n "$bl_size" ]]; then
     opts="$(sed -E 's/(^| )PageSize=[^ ]+//g' <<<"$opts") PageSize=$bl_size"
   fi
+elif [[ " $opts " =~ \ PageSize=[^[:space:]]+\.bl\  ]]; then
+  is_borderless=1
 fi
 
 if [[ " $opts " == *" cupsPrintQuality=High "* || " $opts " == *" print-quality=5 "* ]]; then
+  high_media="highres"
+  if [[ "$is_borderless" == 1 ]]; then
+    high_media="matte"
+  fi
   if [[ " $opts " == *" MediaType=plain "* ]]; then
-    opts="$(sed -E 's/(^| )MediaType=plain( |$)/\1MediaType=matte\2/g' <<<"$opts")"
+    opts="$(sed -E "s/(^| )MediaType=plain( |\$)/\\1MediaType=${high_media}\\2/g" <<<"$opts")"
   elif [[ " $opts " != *" MediaType="* ]]; then
-    opts="$opts MediaType=matte"
+    opts="$opts MediaType=$high_media"
   fi
 fi
 
