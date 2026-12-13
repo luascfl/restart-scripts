@@ -12,6 +12,17 @@ USB_PRODUCT_HEX="${USB_VENDOR_ID#0}/${USB_PRODUCT_ID#0}"
 USB_SYSFS_DIR="${CANON_PRINTER_USB_SYSFS_DIR:-$ROOT/sys/bus/usb/devices}"
 USB_PPD_FILE="${CANON_PRINTER_USB_PPD_FILE:-$ROOT/usr/share/ppd/canong3010.ppd}"
 CNIJBE2_BIN="${CANON_PRINTER_CNIJBE2_BIN:-/usr/lib/cups/backend/cnijbe2}"
+LPA_BIN="${CANON_PRINTER_LPA_BIN:-/usr/sbin/legacy-printer-app}"
+LPA_DISTRO_SERVICE="${CANON_PRINTER_LPA_DISTRO_SERVICE:-legacy-printer-app.service}"
+USB_APP_PORT="${CANON_PRINTER_USB_APP_PORT:-8631}"
+USB_APP_QUEUE_NAME="${CANON_PRINTER_USB_APP_QUEUE_NAME:-g3010-usb}"
+USB_APP_DRIVER="${CANON_PRINTER_USB_APP_DRIVER:-canon--g-3010--ver-5-60-en}"
+USB_APP_SYSTEM_URI="ipp://127.0.0.1:${USB_APP_PORT}/ipp/system"
+USB_IPP_URI="ipp://127.0.0.1:${USB_APP_PORT}/ipp/print/${USB_APP_QUEUE_NAME}"
+USB_APP_SERVICE_NAME="canon-g3010-usb-app.service"
+USB_APP_SERVICE_FILE="$ROOT/etc/systemd/system/$USB_APP_SERVICE_NAME"
+USB_APP_SPOOL_DIR="$ROOT/var/spool/canon-g3010-usb-app"
+USB_APP_STATE_DIR="$ROOT/var/lib/canon-g3010-usb-app"
 CUPS_BROWSED_SERVICE="${CANON_PRINTER_CUPS_BROWSED_SERVICE:-cups-browsed.service}"
 UDEV_RULE_FILE="$ROOT/etc/udev/rules.d/69-canon-g3010-no-autoconfigure.rules"
 ROUTE_HELPER_FILE="$ROOT/usr/local/sbin/canon-g3010-route"
@@ -65,6 +76,7 @@ QUEUE_READBACK_DEADLINE_US=0
 QUEUE_LAST_URI=""
 DESIRED_ROUTE_MODE="wifi"
 DESIRED_ROUTE_URI="$PRINTER_URI"
+DESIRED_USB_DEVICE_URI=""
 GS_DEV_BUILT_BIN=""
 GS_DEV_BUILT_COMMIT=""
 
@@ -170,6 +182,31 @@ ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="$
 EOF
 }
 
+gen_usb_app_service() {
+  cat <<EOF
+[Unit]
+Description=Local IPP Everywhere bridge for Canon $PRINTER_NAME USB (legacy-printer-app)
+After=local-fs.target
+
+[Service]
+Type=simple
+Environment=SPOOL_DIR=/var/spool/canon-g3010-usb-app
+Environment=STATE_DIR=/var/lib/canon-g3010-usb-app
+Environment=STATE_FILE=/var/lib/canon-g3010-usb-app/state.conf
+Environment=FILTER_DIR=/usr/lib/cups/filter
+Environment=BACKEND_DIR=/usr/lib/cups/backend
+Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent
+ExecStartPre=/usr/bin/install -d -m 0755 /var/spool/canon-g3010-usb-app /var/lib/canon-g3010-usb-app
+ExecStart=/usr/sbin/legacy-printer-app server -o listen-hostname=127.0.0.1 -o server-port=$USB_APP_PORT -o server-options=no-tls,no-web-interface
+ExecStop=/usr/sbin/legacy-printer-app -u $USB_APP_SYSTEM_URI shutdown
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 gen_route_service() {
   cat <<EOF
 [Unit]
@@ -190,7 +227,8 @@ gen_route_helper() {
   cat <<EOF
 #!/usr/bin/env bash
 # Managed by setup-canon-g3010-printer.sh.
-# Routes the Canon $PRINTER_NAME CUPS queue to USB when connected, or Wi-Fi IPPS otherwise.
+# Routes the Canon $PRINTER_NAME CUPS queue to driverless IPP Everywhere over USB
+# (via legacy-printer-app on localhost:$USB_APP_PORT) when connected, or Wi-Fi IPPS otherwise.
 set -euo pipefail
 
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
@@ -199,9 +237,15 @@ readonly PRINTER_NAME="$PRINTER_NAME"
 readonly WIFI_URI="$PRINTER_URI"
 readonly USB_VENDOR_ID="$USB_VENDOR_ID"
 readonly USB_PRODUCT_ID="$USB_PRODUCT_ID"
+readonly USB_APP_QUEUE_NAME="$USB_APP_QUEUE_NAME"
+readonly USB_APP_DRIVER="$USB_APP_DRIVER"
+readonly USB_APP_SYSTEM_URI="$USB_APP_SYSTEM_URI"
+readonly USB_IPP_URI="$USB_IPP_URI"
+readonly USB_APP_SERVICE_NAME="$USB_APP_SERVICE_NAME"
 readonly USB_SYSFS_DIR="\${CANON_ROUTE_USB_SYSFS_DIR:-/sys/bus/usb/devices}"
 readonly USB_PPD_FILE="\${CANON_ROUTE_USB_PPD_FILE:-/usr/share/ppd/canong3010.ppd}"
 readonly CNIJBE2_BIN="\${CANON_ROUTE_CNIJBE2_BIN:-/usr/lib/cups/backend/cnijbe2}"
+readonly LPA_BIN="\${CANON_ROUTE_LPA_BIN:-/usr/sbin/legacy-printer-app}"
 readonly STATE_DIR="\${CANON_ROUTE_STATE_DIR:-/var/lib/lubuntu-optimize}"
 readonly CUPS_PPD_FILE="\${CANON_ROUTE_CUPS_PPD_FILE:-/etc/cups/ppd/\${PRINTER_NAME}.ppd}"
 readonly MANAGED_PPD_FILE="\$STATE_DIR/\${PRINTER_NAME}.managed.ppd"
@@ -213,6 +257,7 @@ readonly LPADMIN_BIN="\${CANON_ROUTE_LPADMIN_BIN:-lpadmin}"
 readonly LPSTAT_BIN="\${CANON_ROUTE_LPSTAT_BIN:-lpstat}"
 readonly CUPSENABLE_BIN="\${CANON_ROUTE_CUPSENABLE_BIN:-cupsenable}"
 readonly CUPSACCEPT_BIN="\${CANON_ROUTE_CUPSACCEPT_BIN:-cupsaccept}"
+readonly SYSTEMCTL_BIN="\${CANON_ROUTE_SYSTEMCTL_BIN:-systemctl}"
 readonly SETTLE_SECONDS="\${CANON_ROUTE_SETTLE_SECONDS:-2}"
 readonly JOB_WAIT_MAX_SECONDS="\${CANON_ROUTE_JOB_WAIT_MAX_SECONDS:-300}"
 
@@ -273,6 +318,29 @@ cache_wifi_ppd() {
   fi
 }
 
+wait_for_usb_app() {
+  local attempt
+  for attempt in \$(seq 1 50); do
+    if "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+ensure_usb_app_ready() {
+  local usb_device_uri="\$1" printers_out
+  "\$SYSTEMCTL_BIN" start "\$USB_APP_SERVICE_NAME"
+  wait_for_usb_app || return 1
+  printers_out="\$("\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
+  if grep -Fqx -- "\$USB_APP_QUEUE_NAME" <<<"\$printers_out"; then
+    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" modify -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+  else
+    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+  fi
+}
+
 apply_route() {
   local current_uri usb_uri
 
@@ -283,29 +351,32 @@ apply_route() {
     cache_wifi_ppd
   fi
 
-  if [[ -r "\$USB_PPD_FILE" && -x "\$CNIJBE2_BIN" ]] && usb_uri="\$(detect_usb_uri)"; then
-    if [[ "\$current_uri" == "\$usb_uri" ]]; then
+  if [[ -x "\$LPA_BIN" && -r "\$USB_PPD_FILE" && -x "\$CNIJBE2_BIN" ]] && usb_uri="\$(detect_usb_uri)"; then
+    ensure_usb_app_ready "\$usb_uri" || return 1
+    if [[ "\$current_uri" == "\$USB_IPP_URI" ]]; then
       return 0
     fi
     wait_until_idle || return 0
-    "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$usb_uri" -P "\$USB_PPD_FILE"
+    "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$USB_IPP_URI" -m everywhere
     "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
     "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
     sync_managed_ppd
   else
-    if [[ "\$current_uri" == "\$WIFI_URI" ]]; then
-      return 0
+    if [[ "\$current_uri" != "\$WIFI_URI" ]]; then
+      wait_until_idle || return 0
+      if "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere 2>/dev/null; then
+        cache_wifi_ppd
+      elif [[ -r "\$WIFI_PPD_CACHE_FILE" ]]; then
+        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -P "\$WIFI_PPD_CACHE_FILE"
+      else
+        "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere
+        cache_wifi_ppd
+      fi
+      "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
+      "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
+      sync_managed_ppd
     fi
-    wait_until_idle || return 0
-    if [[ -r "\$WIFI_PPD_CACHE_FILE" ]]; then
-      "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -P "\$WIFI_PPD_CACHE_FILE"
-    else
-      "\$LPADMIN_BIN" -p "\$PRINTER_NAME" -v "\$WIFI_URI" -m everywhere
-      cache_wifi_ppd
-    fi
-    "\$CUPSENABLE_BIN" "\$PRINTER_NAME" || true
-    "\$CUPSACCEPT_BIN" "\$PRINTER_NAME" || true
-    sync_managed_ppd
+    "\$SYSTEMCTL_BIN" stop "\$USB_APP_SERVICE_NAME" 2>/dev/null || true
   fi
 }
 
@@ -415,23 +486,25 @@ detect_usb_uri() {
 }
 
 can_use_usb_route() {
-  [[ -r "$USB_PPD_FILE" && -x "$CNIJBE2_BIN" ]]
+  [[ -x "$LPA_BIN" && -r "$USB_PPD_FILE" && -x "$CNIJBE2_BIN" ]]
 }
 
 refresh_desired_route() {
   local usb_uri
   if can_use_usb_route && usb_uri="$(detect_usb_uri)"; then
     DESIRED_ROUTE_MODE="usb"
-    DESIRED_ROUTE_URI="$usb_uri"
+    DESIRED_ROUTE_URI="$USB_IPP_URI"
+    DESIRED_USB_DEVICE_URI="$usb_uri"
   else
     DESIRED_ROUTE_MODE="wifi"
     DESIRED_ROUTE_URI="$PRINTER_URI"
+    DESIRED_USB_DEVICE_URI=""
   fi
 }
 
 is_managed_queue_uri() {
   local uri="$1"
-  [[ "$uri" == "$PRINTER_URI" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
+  [[ "$uri" == "$PRINTER_URI" || "$uri" == "$USB_IPP_URI" || "$uri" == cnijbe2://Canon/\?port=usb* ]]
 }
 
 queue_matches() {
@@ -511,6 +584,85 @@ route_helper_matches() {
 
 route_service_matches() {
   [[ -f "$ROUTE_SERVICE_FILE" ]] && gen_route_service | cmp -s - "$ROUTE_SERVICE_FILE"
+}
+
+usb_app_service_matches() {
+  [[ -f "$USB_APP_SERVICE_FILE" ]] && gen_usb_app_service | cmp -s - "$USB_APP_SERVICE_FILE"
+}
+
+usb_app_service_active() {
+  [[ -n "$ROOT" ]] && return 0
+  "$SYSTEMCTL_BIN" is-active --quiet "$USB_APP_SERVICE_NAME" 2>/dev/null
+}
+
+wait_for_usb_app_ready() {
+  local attempt
+  for attempt in $(seq 1 50); do
+    if "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+ensure_usb_printer_app() {
+  local tmp printers_out
+
+  if [[ ! -x "$LPA_BIN" ]]; then
+    if [[ -n "$ROOT" ]]; then
+      die "legacy-printer-app ausente em $LPA_BIN"
+    fi
+    require_command "$APT_GET_BIN"
+    write_state_snapshot
+    root_cmd "$APT_GET_BIN" install -y legacy-printer-app
+    [[ -x "$LPA_BIN" ]] || die "falha ao instalar legacy-printer-app"
+    applied "pacote legacy-printer-app instalado"
+  else
+    already "legacy-printer-app instalado ($LPA_BIN)"
+  fi
+
+  if [[ -z "$ROOT" ]] && { "$SYSTEMCTL_BIN" is-enabled --quiet "$LPA_DISTRO_SERVICE" 2>/dev/null || "$SYSTEMCTL_BIN" is-active --quiet "$LPA_DISTRO_SERVICE" 2>/dev/null; }; then
+    write_state_snapshot
+    root_cmd "$SYSTEMCTL_BIN" disable --now "$LPA_DISTRO_SERVICE"
+    applied "serviço padrão $LPA_DISTRO_SERVICE desabilitado (usando $USB_APP_SERVICE_NAME local)"
+  fi
+
+  if usb_app_service_matches; then
+    already "serviço $USB_APP_SERVICE_NAME"
+  else
+    write_state_snapshot
+    tmp="$(mktemp)"
+    gen_usb_app_service >"$tmp"
+    root_cmd install -D -m 0644 "$tmp" "$USB_APP_SERVICE_FILE"
+    rm -f "$tmp"
+    usb_app_service_matches || die "o serviço $USB_APP_SERVICE_FILE não foi gravado corretamente"
+    state_update ROUTE_INSTALLED 1
+    if [[ -z "$ROOT" ]]; then
+      root_cmd "$SYSTEMCTL_BIN" daemon-reload
+    fi
+    applied "serviço $USB_APP_SERVICE_NAME (IPP Everywhere USB em 127.0.0.1:$USB_APP_PORT)"
+  fi
+
+  refresh_desired_route
+  if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
+    if [[ -z "$ROOT" ]]; then
+      if ! usb_app_service_active; then
+        root_cmd "$SYSTEMCTL_BIN" start "$USB_APP_SERVICE_NAME"
+      fi
+      wait_for_usb_app_ready || die "serviço $USB_APP_SERVICE_NAME não respondeu em $USB_APP_SYSTEM_URI"
+    fi
+    printers_out="$("$LPA_BIN" -u "$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
+    if grep -Fqx -- "$USB_APP_QUEUE_NAME" <<<"$printers_out"; then
+      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" modify -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
+      already "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
+    else
+      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
+      applied "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
+    fi
+  elif [[ -z "$ROOT" ]] && usb_app_service_active; then
+    root_cmd "$SYSTEMCTL_BIN" stop "$USB_APP_SERVICE_NAME" || true
+  fi
 }
 
 route_service_enabled() {
@@ -659,11 +811,13 @@ ensure_queue() {
 
   write_state_snapshot
   if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
-    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -P "$USB_PPD_FILE"
+    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -m everywhere
+  elif root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -m everywhere; then
+    :
   elif root_cmd test -r "$WIFI_PPD_CACHE_FILE"; then
     root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -P "$WIFI_PPD_CACHE_FILE"
   else
-    root_cmd "$LPADMIN_BIN" -p "$PRINTER_NAME" -v "$DESIRED_ROUTE_URI" -m everywhere
+    die "não foi possível configurar $PRINTER_NAME em $DESIRED_ROUTE_URI"
   fi
   cache_wifi_ppd_if_current
   capture_managed_queue_ppd
@@ -672,7 +826,7 @@ ensure_queue() {
     die "a fila $PRINTER_NAME não convergiu em até ${QUEUE_READBACK_TIMEOUT_SECONDS} segundos; última URI observada: ${QUEUE_LAST_URI:-indisponível}"
   fi
   if [[ "$DESIRED_ROUTE_MODE" == usb ]]; then
-    applied "fila $PRINTER_NAME em USB ($DESIRED_ROUTE_URI)"
+    applied "fila $PRINTER_NAME em USB IPP Everywhere ($DESIRED_ROUTE_URI)"
   else
     applied "fila $PRINTER_NAME em Wi-Fi IPPS"
   fi
@@ -1191,6 +1345,20 @@ do_status() {
   if cups_browsed_disabled; then report ok "$CUPS_BROWSED_SERVICE desabilitado"; else report faltando "$CUPS_BROWSED_SERVICE" "habilitado, pode recriar filas genéricas"; fi
   if udev_rule_matches; then report ok "regra udev Canon"; else report faltando "regra udev Canon" "$UDEV_RULE_FILE ausente ou diferente"; fi
   if route_helper_matches; then report ok "roteador automático USB/Wi-Fi ($ROUTE_HELPER_FILE)"; else report faltando "roteador automático USB/Wi-Fi" "$ROUTE_HELPER_FILE ausente ou diferente"; fi
+  if [[ -x "$LPA_BIN" ]]; then
+    report ok "legacy-printer-app ($LPA_BIN)"
+  else
+    report faltando "legacy-printer-app" "$LPA_BIN ausente (rode enable)"
+  fi
+  if usb_app_service_matches; then
+    if [[ "$DESIRED_ROUTE_MODE" == usb ]] && ! usb_app_service_active; then
+      report faltando "serviço $USB_APP_SERVICE_NAME" "inativo com USB conectado"
+    else
+      report ok "serviço $USB_APP_SERVICE_NAME"
+    fi
+  else
+    report faltando "serviço $USB_APP_SERVICE_NAME" "$USB_APP_SERVICE_FILE ausente ou diferente"
+  fi
   if route_service_matches && route_service_enabled; then
     report ok "serviço $ROUTE_SERVICE_NAME habilitado"
   else
@@ -1232,6 +1400,7 @@ do_enable() {
   require_command "$UDEVADM_BIN"
   require_command "$SHA256SUM_BIN"
 
+  ensure_usb_printer_app
   ensure_queue
   ensure_default_printer
   ensure_queue_ready
@@ -1375,22 +1544,38 @@ remove_udev_rule() {
 }
 
 remove_route_automation() {
-  [[ "$(state_value ROUTE_INSTALLED 0)" == 1 || -e "$ROUTE_HELPER_FILE" || -e "$ROUTE_SERVICE_FILE" ]] || return 0
+  local need_daemon_reload=0
+  [[ "$(state_value ROUTE_INSTALLED 0)" == 1 || -e "$ROUTE_HELPER_FILE" || -e "$ROUTE_SERVICE_FILE" || -e "$USB_APP_SERVICE_FILE" ]] || return 0
 
   if [[ -z "$ROOT" ]] && "$SYSTEMCTL_BIN" is-enabled --quiet "$ROUTE_SERVICE_NAME" 2>/dev/null; then
     root_cmd "$SYSTEMCTL_BIN" disable "$ROUTE_SERVICE_NAME"
+  fi
+  if [[ -z "$ROOT" ]] && "$SYSTEMCTL_BIN" is-active --quiet "$USB_APP_SERVICE_NAME" 2>/dev/null; then
+    root_cmd "$SYSTEMCTL_BIN" stop "$USB_APP_SERVICE_NAME"
   fi
 
   if [[ -e "$ROUTE_SERVICE_FILE" ]]; then
     if route_service_matches; then
       root_cmd rm -f "$ROUTE_SERVICE_FILE"
-      if [[ -z "$ROOT" ]]; then
-        root_cmd "$SYSTEMCTL_BIN" daemon-reload
-      fi
+      need_daemon_reload=1
       removed "serviço $ROUTE_SERVICE_NAME"
     else
       warn "$ROUTE_SERVICE_FILE mudou após enable, mantido"
     fi
+  fi
+
+  if [[ -e "$USB_APP_SERVICE_FILE" ]]; then
+    if usb_app_service_matches; then
+      root_cmd rm -f "$USB_APP_SERVICE_FILE"
+      need_daemon_reload=1
+      removed "serviço $USB_APP_SERVICE_NAME"
+    else
+      warn "$USB_APP_SERVICE_FILE mudou após enable, mantido"
+    fi
+  fi
+
+  if [[ "$need_daemon_reload" == 1 && -z "$ROOT" ]]; then
+    root_cmd "$SYSTEMCTL_BIN" daemon-reload
   fi
 
   if [[ -e "$ROUTE_HELPER_FILE" ]]; then
@@ -1401,6 +1586,8 @@ remove_route_automation() {
       warn "$ROUTE_HELPER_FILE mudou após enable, mantido"
     fi
   fi
+
+  root_cmd rm -rf "$USB_APP_SPOOL_DIR" "$USB_APP_STATE_DIR"
 }
 
 do_disable() {
