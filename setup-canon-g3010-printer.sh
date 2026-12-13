@@ -230,12 +230,12 @@ detect_usb_uri() {
     vid="\$(cat "\$dev/idVendor" 2>/dev/null || true)"
     pid="\$(cat "\$dev/idProduct" 2>/dev/null || true)"
     if [[ "\$vid" == "\$USB_VENDOR_ID" && "\$pid" == "\$USB_PRODUCT_ID" ]]; then
-      if [[ -x "\$CNIJBE2_BIN" ]]; then
-        uri="\$("\$CNIJBE2_BIN" 2>/dev/null | awk '\$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print \$2; exit }')"
-      fi
-      if [[ -z "\$uri" && -r "\$dev/serial" ]]; then
+      if [[ -r "\$dev/serial" ]]; then
         serial="\$(tr -d '[:space:]' <"\$dev/serial" 2>/dev/null || true)"
         [[ -n "\$serial" ]] && uri="cnijbe2://Canon/?port=usb&serial=\$serial"
+      fi
+      if [[ -z "\$uri" && -x "\$CNIJBE2_BIN" ]]; then
+        uri="\$(timeout 3 "\$CNIJBE2_BIN" 2>/dev/null | awk '\$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print \$2; exit }')"
       fi
       if [[ -n "\$uri" ]]; then
         printf '%s\n' "\$uri"
@@ -398,12 +398,12 @@ detect_usb_uri() {
     vid="$(cat "$dev/idVendor" 2>/dev/null || true)"
     pid="$(cat "$dev/idProduct" 2>/dev/null || true)"
     if [[ "$vid" == "$USB_VENDOR_ID" && "$pid" == "$USB_PRODUCT_ID" ]]; then
-      if [[ -x "$CNIJBE2_BIN" ]]; then
-        uri="$("$CNIJBE2_BIN" 2>/dev/null | awk '$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print $2; exit }')"
-      fi
-      if [[ -z "$uri" && -r "$dev/serial" ]]; then
+      if [[ -r "$dev/serial" ]]; then
         serial="$(tr -d '[:space:]' <"$dev/serial" 2>/dev/null || true)"
         [[ -n "$serial" ]] && uri="cnijbe2://Canon/?port=usb&serial=$serial"
+      fi
+      if [[ -z "$uri" && -x "$CNIJBE2_BIN" ]]; then
+        uri="$(timeout 3 "$CNIJBE2_BIN" 2>/dev/null | awk '$2 ~ /^cnijbe2:\/\/Canon\/\?port=usb/ { print $2; exit }')"
       fi
       if [[ -n "$uri" ]]; then
         printf '%s\n' "$uri"
