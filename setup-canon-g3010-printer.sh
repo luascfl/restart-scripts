@@ -475,12 +475,18 @@ wait_for_usb_app() {
 }
 
 ensure_usb_app_ready() {
-  local usb_device_uri="\$1" printers_out
+  local usb_device_uri="\$1" printers_out state_file="/var/lib/canon-g3010-usb-app/state.conf"
   "\$SYSTEMCTL_BIN" start "\$USB_APP_SERVICE_NAME"
   wait_for_usb_app || return 1
   printers_out="\$("\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
   if grep -Fqx -- "\$USB_APP_QUEUE_NAME" <<<"\$printers_out"; then
-    "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" modify -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+    if [[ -r "\$state_file" ]] && grep -Fq "driver=\"\$USB_APP_DRIVER\"" "\$state_file" && grep -Fq "uri=\"cups:\$usb_device_uri\"" "\$state_file"; then
+      return 0
+    fi
+    "\$LPA_BIN" -u "\$USB_IPP_URI" modify -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null || {
+      "\$LPA_BIN" -u "\$USB_IPP_URI" delete >/dev/null || true
+      "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
+    }
   else
     "\$LPA_BIN" -u "\$USB_APP_SYSTEM_URI" add -d "\$USB_APP_QUEUE_NAME" -m "\$USB_APP_DRIVER" -v "cups:\$usb_device_uri" >/dev/null
   fi
@@ -953,8 +959,15 @@ ensure_usb_printer_app() {
     fi
     printers_out="$("$LPA_BIN" -u "$USB_APP_SYSTEM_URI" printers 2>/dev/null || true)"
     if grep -Fqx -- "$USB_APP_QUEUE_NAME" <<<"$printers_out"; then
-      root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" modify -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
-      already "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
+      if [[ -r "$USB_APP_STATE_DIR/state.conf" ]] && grep -Fq "driver=\"$USB_APP_DRIVER\"" "$USB_APP_STATE_DIR/state.conf" && grep -Fq "uri=\"cups:$DESIRED_USB_DEVICE_URI\"" "$USB_APP_STATE_DIR/state.conf"; then
+        already "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
+      else
+        root_cmd "$LPA_BIN" -u "$USB_IPP_URI" modify -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null || {
+          root_cmd "$LPA_BIN" -u "$USB_IPP_URI" delete >/dev/null || true
+          root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
+        }
+        applied "fila USB IPP $USB_APP_QUEUE_NAME atualizada em $USB_APP_SERVICE_NAME"
+      fi
     else
       root_cmd "$LPA_BIN" -u "$USB_APP_SYSTEM_URI" add -d "$USB_APP_QUEUE_NAME" -m "$USB_APP_DRIVER" -v "cups:$DESIRED_USB_DEVICE_URI" >/dev/null
       applied "fila USB IPP $USB_APP_QUEUE_NAME em $USB_APP_SERVICE_NAME"
