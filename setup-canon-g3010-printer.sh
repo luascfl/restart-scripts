@@ -70,7 +70,7 @@ format_seconds() {
 }
 
 run_lpstat() {
-  "$PYTHON_BIN" -c '
+  LC_ALL=C "$PYTHON_BIN" -c '
 import os
 import signal
 import subprocess
