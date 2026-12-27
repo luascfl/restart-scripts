@@ -651,7 +651,13 @@ start_icewm_tray_indicator() {
   pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
   _attempt=1
   while [ "\$_attempt" -le 4 ]; do
-    if [ -n "\$_xdg_cfg" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+      if [ -n "\$_xdg_cfg" ]; then
+        XDG_CONFIG_HOME="\$_xdg_cfg" setsid -f "\$_bin" </dev/null >/dev/null 2>&1
+      else
+        setsid -f "\$_bin" </dev/null >/dev/null 2>&1
+      fi
+    elif [ -n "\$_xdg_cfg" ]; then
       XDG_CONFIG_HOME="\$_xdg_cfg" nohup "\$_bin" </dev/null >/dev/null 2>&1 &
     else
       nohup "\$_bin" </dev/null >/dev/null 2>&1 &
@@ -958,7 +964,13 @@ start_applets() {
       fi
     fi
 
-    if [[ "$use_tray_gtk" == 1 ]]; then
+    if has_cmd setsid; then
+      if [[ "$use_tray_gtk" == 1 ]]; then
+        XDG_CONFIG_HOME="$TRAY_GTK_DIR" setsid -f "$bin" </dev/null >/dev/null 2>&1
+      else
+        setsid -f "$bin" </dev/null >/dev/null 2>&1
+      fi
+    elif [[ "$use_tray_gtk" == 1 ]]; then
       XDG_CONFIG_HOME="$TRAY_GTK_DIR" nohup "$bin" </dev/null >/dev/null 2>&1 &
     else
       nohup "$bin" </dev/null >/dev/null 2>&1 &
