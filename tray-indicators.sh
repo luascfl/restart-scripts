@@ -14,24 +14,32 @@
 #   help     show this usage text
 #
 # Test overrides:
-#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
-#   XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
-#   XFCONF_QUERY_BIN, PYTHON_BIN
+#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, ICEWM_THEME_FILE,
+#   ICEWM_DARK_THEME, ICEWM_LIGHT_THEME, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+#   TRAY_COLOR_SCHEME, XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME,
+#   APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
 readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
 readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
+readonly ICEWM_THEME_FILE="${ICEWM_THEME_FILE:-$TARGET_HOME/.icewm/theme}"
+readonly ICEWM_DARK_THEME="${ICEWM_DARK_THEME:-Infadel2/default.theme}"
+readonly ICEWM_LIGHT_THEME="${ICEWM_LIGHT_THEME:-default/default.theme}"
 readonly TRAY_GTK_DIR="${TRAY_GTK_DIR:-$TARGET_HOME/.config/icewm-tray-gtk}"
 readonly TRAY_GTK_SETTINGS="$TRAY_GTK_DIR/gtk-3.0/settings.ini"
 readonly TRAY_GTK_XFCE_LINK="$TRAY_GTK_DIR/xfce4"
+readonly TRAY_GTK_NMTRAY_LINK="$TRAY_GTK_DIR/nm-tray"
 readonly TRAY_ICON_THEME_NAME="icewm-tray"
 readonly TRAY_ICON_THEME_DIR="${TRAY_ICON_THEME_DIR:-$TARGET_HOME/.local/share/icons/$TRAY_ICON_THEME_NAME}"
+readonly TRAY_COLOR_SCHEME="${TRAY_COLOR_SCHEME:-auto}"
 readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml}"
 readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
 readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
 readonly XFPM_BACKUP="$STATE_DIR/xfce4-power-manager.xml.orig"
+readonly THEME_STATE_FILE="$STATE_DIR/tray-indicators-theme.state"
+readonly THEME_BACKUP="$STATE_DIR/icewm-theme.orig"
 readonly LEGACY_TRAY_BIN="$TARGET_HOME/.local/bin/tray-indicators"
 readonly SKIP_RUNTIME="${TRAY_INDICATORS_SKIP_RUNTIME:-0}"
 readonly APT_GET_BIN="${APT_GET_BIN:-apt-get}"
@@ -42,12 +50,12 @@ readonly BEGIN_MARKER="# BEGIN icewm tray indicators"
 readonly END_MARKER="# END icewm tray indicators"
 readonly XFPM_CHANNEL="xfce4-power-manager"
 
-# Format: binary;apt_package;pgrep_regex;use_tray_gtk
+# Format: binary;apt_package;pgrep_regex;use_tray_gtk;use_qt_gtk3
 readonly -a INDICATORS=(
-  'nm-tray;nm-tray;(^|/)nm-tray( |$);0'
-  'pnmixer;pnmixer;(^|/)pnmixer( |$);0'
-  'blueman-applet;blueman;(^|/)blueman-applet( |$);1'
-  'xfce4-power-manager;xfce4-power-manager;(^|/)xfce4-power-manager( |$);1'
+  'nm-tray;nm-tray;(^|/)nm-tray( |$);1;1'
+  'pnmixer;pnmixer;(^|/)pnmixer( |$);0;0'
+  'blueman-applet;blueman;(^|/)blueman-applet( |$);1;0'
+  'xfce4-power-manager;xfce4-power-manager;(^|/)xfce4-power-manager( |$);1;0'
 )
 
 # Respect /etc/systemd/logind.conf.d/keep-lid.conf (HandleLidSwitch=ignore, IdleAction=ignore).
@@ -106,9 +114,10 @@ Uso: $SCRIPT_NAME status|enable|disable|help
   help     mostra esta ajuda
 
 Variáveis de ambiente para testes:
-  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
-  XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
-  XFCONF_QUERY_BIN, PYTHON_BIN
+  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, ICEWM_THEME_FILE,
+  ICEWM_DARK_THEME, ICEWM_LIGHT_THEME, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+  TRAY_COLOR_SCHEME (auto|dark|light), XFPM_CONF, STATE_DIR,
+  TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
 }
 
@@ -140,11 +149,11 @@ ensure_apt_updated_once() {
 }
 
 ensure_packages() {
-  local spec bin pkg pat use_tray_gtk
+  local spec bin pkg pat use_tray_gtk use_qt_gtk3
   local -a missing_pkgs=() missing_bins=()
 
   for spec in "${INDICATORS[@]}"; do
-    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
     if has_cmd "$bin"; then
       already "pacote $pkg ($bin)"
     else
@@ -378,15 +387,63 @@ revert_xfpm_config() {
 }
 
 # ---------------------------------------------------------------------------
-# Tema GTK3 isolado da tray (ícones nítidos na barra clara do IceWM)
+# Tema GTK3 isolado da tray (ícones nítidos + modo escuro/claro automático)
 # ---------------------------------------------------------------------------
 
+resolve_color_scheme() {
+  case "$TRAY_COLOR_SCHEME" in
+    dark|light)
+      printf '%s\n' "$TRAY_COLOR_SCHEME"
+      return 0
+      ;;
+    auto) ;;
+    *)
+      die "valor inválido para TRAY_COLOR_SCHEME: '$TRAY_COLOR_SCHEME' (use auto, dark ou light)"
+      ;;
+  esac
+
+  if [[ "$SKIP_RUNTIME" != 1 && "$TARGET_HOME" == "$HOME" ]] && has_cmd gsettings; then
+    local gs
+    gs="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
+    case "$gs" in
+      *prefer-dark*)
+        printf 'dark\n'
+        return 0
+        ;;
+      *prefer-light*)
+        printf 'light\n'
+        return 0
+        ;;
+    esac
+  fi
+
+  local sys_ini="$TARGET_HOME/.config/gtk-3.0/settings.ini"
+  if [[ -f "$sys_ini" ]] && grep -qiE '^gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*(1|true)$|^gtk-theme-name[[:space:]]*=[[:space:]]*.*dark' "$sys_ini"; then
+    printf 'dark\n'
+  else
+    printf 'light\n'
+  fi
+}
+
 gen_tray_gtk_settings() {
+  local scheme gtk_theme prefer_dark
+  scheme="$(resolve_color_scheme)"
+  if [[ "$scheme" == "dark" ]]; then
+    gtk_theme="Breeze-Dark"
+    prefer_dark="1"
+  else
+    gtk_theme="Breeze"
+    prefer_dark="0"
+  fi
   cat <<EOF
-# Managed by tray-indicators.sh for crisp icons on IceWM's light taskbar.
+# Managed by tray-indicators.sh for crisp icons and automatic dark/light menus on IceWM.
 [Settings]
-gtk-theme-name = Adwaita
+gtk-theme-name = $gtk_theme
+gtk-application-prefer-dark-theme = $prefer_dark
 gtk-icon-theme-name = $TRAY_ICON_THEME_NAME
+gtk-font-name = Ubuntu 11
+gtk-cursor-theme-name = breeze_cursors
+gtk-cursor-theme-size = 16
 EOF
 }
 
@@ -394,7 +451,9 @@ tray_gtk_config_matches() {
   [[ -f "$TRAY_GTK_SETTINGS" ]] &&
     gen_tray_gtk_settings | cmp -s - "$TRAY_GTK_SETTINGS" &&
     [[ -L "$TRAY_GTK_XFCE_LINK" ]] &&
-    [[ "$(readlink -- "$TRAY_GTK_XFCE_LINK")" == "$TARGET_HOME/.config/xfce4" ]]
+    [[ "$(readlink -- "$TRAY_GTK_XFCE_LINK")" == "$TARGET_HOME/.config/xfce4" ]] &&
+    [[ -L "$TRAY_GTK_NMTRAY_LINK" ]] &&
+    [[ "$(readlink -- "$TRAY_GTK_NMTRAY_LINK")" == "$TARGET_HOME/.config/nm-tray" ]]
 }
 
 ensure_tray_gtk_config() {
@@ -411,18 +470,19 @@ ensure_tray_gtk_config() {
   temp_file=""
 
   ln -sfn -- "$TARGET_HOME/.config/xfce4" "$TRAY_GTK_XFCE_LINK"
+  ln -sfn -- "$TARGET_HOME/.config/nm-tray" "$TRAY_GTK_NMTRAY_LINK"
   tray_gtk_config_matches || die "falha ao validar $TRAY_GTK_SETTINGS"
   GTK_CONFIG_CHANGED=1
-  applied "tema GTK da tray ($TRAY_GTK_SETTINGS)"
+  applied "tema GTK da tray ($TRAY_GTK_SETTINGS, modo=$(resolve_color_scheme))"
 }
 
 remove_tray_gtk_config() {
-  if [[ ! -d "$TRAY_GTK_DIR" && ! -e "$TRAY_GTK_SETTINGS" && ! -L "$TRAY_GTK_XFCE_LINK" ]]; then
+  if [[ ! -d "$TRAY_GTK_DIR" && ! -e "$TRAY_GTK_SETTINGS" && ! -L "$TRAY_GTK_XFCE_LINK" && ! -L "$TRAY_GTK_NMTRAY_LINK" ]]; then
     already_off "tema GTK da tray"
     return 0
   fi
 
-  rm -f -- "$TRAY_GTK_SETTINGS" "$TRAY_GTK_XFCE_LINK"
+  rm -f -- "$TRAY_GTK_SETTINGS" "$TRAY_GTK_XFCE_LINK" "$TRAY_GTK_NMTRAY_LINK"
   rmdir -- "$TRAY_GTK_DIR/gtk-3.0" 2>/dev/null || true
   rmdir -- "$TRAY_GTK_DIR" 2>/dev/null || true
   removed "tema GTK da tray ($TRAY_GTK_DIR)"
@@ -643,20 +703,42 @@ remove_tray_icon_theme() {
 gen_startup_block() {
   cat <<EOF
 $BEGIN_MARKER
+sync_icewm_tray_gtk_theme() {
+  _theme='Breeze'
+  _dark=0
+  _icewm_theme='$ICEWM_LIGHT_THEME'
+  _scheme="\$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
+  case "\$_scheme" in
+    *prefer-dark*) _theme='Breeze-Dark'; _dark=1; _icewm_theme='$ICEWM_DARK_THEME' ;;
+    *prefer-light*) _theme='Breeze'; _dark=0; _icewm_theme='$ICEWM_LIGHT_THEME' ;;
+    *) grep -qiE '^gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*(1|true)\$|^gtk-theme-name[[:space:]]*=[[:space:]]*.*dark' '$TARGET_HOME/.config/gtk-3.0/settings.ini' 2>/dev/null && { _theme='Breeze-Dark'; _dark=1; _icewm_theme='$ICEWM_DARK_THEME'; } || true ;;
+  esac
+  mkdir -p '$TRAY_GTK_DIR/gtk-3.0'
+  printf '# Managed by tray-indicators.sh for crisp icons and automatic dark/light menus on IceWM.\n[Settings]\ngtk-theme-name = %s\ngtk-application-prefer-dark-theme = %s\ngtk-icon-theme-name = $TRAY_ICON_THEME_NAME\ngtk-font-name = Ubuntu 11\ngtk-cursor-theme-name = breeze_cursors\ngtk-cursor-theme-size = 16\n' "\$_theme" "\$_dark" >'$TRAY_GTK_SETTINGS'
+  ln -sfn '$TARGET_HOME/.config/xfce4' '$TRAY_GTK_XFCE_LINK'
+  ln -sfn '$TARGET_HOME/.config/nm-tray' '$TRAY_GTK_NMTRAY_LINK'
+  mkdir -p "\$(dirname -- '$ICEWM_THEME_FILE')"
+  printf 'Theme="%s"\n' "\$_icewm_theme" >'$ICEWM_THEME_FILE'
+}
 start_icewm_tray_indicator() {
   _bin="\$1"
   _pat="\$2"
   _xdg_cfg="\$3"
+  _qt_theme="\$4"
   command -v "\$_bin" >/dev/null 2>&1 || return 0
   pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
   _attempt=1
   while [ "\$_attempt" -le 4 ]; do
     if command -v setsid >/dev/null 2>&1; then
-      if [ -n "\$_xdg_cfg" ]; then
+      if [ -n "\$_xdg_cfg" ] && [ -n "\$_qt_theme" ]; then
+        QT_QPA_PLATFORMTHEME="\$_qt_theme" XDG_CONFIG_HOME="\$_xdg_cfg" setsid -f "\$_bin" </dev/null >/dev/null 2>&1
+      elif [ -n "\$_xdg_cfg" ]; then
         XDG_CONFIG_HOME="\$_xdg_cfg" setsid -f "\$_bin" </dev/null >/dev/null 2>&1
       else
         setsid -f "\$_bin" </dev/null >/dev/null 2>&1
       fi
+    elif [ -n "\$_xdg_cfg" ] && [ -n "\$_qt_theme" ]; then
+      QT_QPA_PLATFORMTHEME="\$_qt_theme" XDG_CONFIG_HOME="\$_xdg_cfg" nohup "\$_bin" </dev/null >/dev/null 2>&1 &
     elif [ -n "\$_xdg_cfg" ]; then
       XDG_CONFIG_HOME="\$_xdg_cfg" nohup "\$_bin" </dev/null >/dev/null 2>&1 &
     else
@@ -667,10 +749,11 @@ start_icewm_tray_indicator() {
     _attempt=\$((_attempt + 1))
   done
 }
-start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)' ''
-start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)' ''
-start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)' '$TRAY_GTK_DIR'
-start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)' '$TRAY_GTK_DIR'
+sync_icewm_tray_gtk_theme
+start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)' '$TRAY_GTK_DIR' 'gtk3'
+start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)' '' ''
+start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)' '$TRAY_GTK_DIR' ''
+start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)' '$TRAY_GTK_DIR' ''
 $END_MARKER
 EOF
 }
@@ -884,6 +967,68 @@ remove_prefs_block() {
   removed "bloco de preferências do IceWM ($PREFS_FILE)"
 }
 
+gen_icewm_theme() {
+  local scheme
+  scheme="$(resolve_color_scheme)"
+  if [[ "$scheme" == "dark" ]]; then
+    printf 'Theme="%s"\n' "$ICEWM_DARK_THEME"
+  else
+    printf 'Theme="%s"\n' "$ICEWM_LIGHT_THEME"
+  fi
+}
+
+icewm_theme_matches() {
+  [[ -f "$ICEWM_THEME_FILE" ]] && gen_icewm_theme | cmp -s - "$ICEWM_THEME_FILE"
+}
+
+ensure_icewm_theme() {
+  [[ ! -L "$ICEWM_THEME_FILE" ]] || die "recusa alterar tema simbólico: $ICEWM_THEME_FILE"
+
+  if icewm_theme_matches; then
+    already "tema do IceWM ($ICEWM_THEME_FILE)"
+    return 0
+  fi
+
+  mkdir -p -- "$STATE_DIR" "$(dirname -- "$ICEWM_THEME_FILE")"
+  if [[ ! -f "$THEME_STATE_FILE" ]]; then
+    if [[ -f "$ICEWM_THEME_FILE" ]]; then
+      cp -p -- "$ICEWM_THEME_FILE" "$THEME_BACKUP"
+      printf 'icewm_theme_existed=1\n' >"$THEME_STATE_FILE"
+    else
+      printf 'icewm_theme_existed=0\n' >"$THEME_STATE_FILE"
+    fi
+  fi
+
+  temp_file="$(mktemp "$(dirname -- "$ICEWM_THEME_FILE")/.theme.XXXXXX")"
+  gen_icewm_theme >"$temp_file"
+  chmod 0644 "$temp_file"
+  mv -f -- "$temp_file" "$ICEWM_THEME_FILE"
+  temp_file=""
+
+  icewm_theme_matches || die "falha ao validar $ICEWM_THEME_FILE"
+  PREFS_CHANGED=1
+  applied "tema do IceWM ($ICEWM_THEME_FILE, modo=$(resolve_color_scheme))"
+}
+
+revert_icewm_theme() {
+  local existed=""
+  if [[ ! -f "$THEME_STATE_FILE" ]]; then
+    already_off "tema do IceWM"
+    return 0
+  fi
+
+  existed="$(sed -n 's/^icewm_theme_existed=//p' "$THEME_STATE_FILE" | head -n 1)"
+  if [[ "$existed" == "1" && -f "$THEME_BACKUP" ]]; then
+    mkdir -p -- "$(dirname -- "$ICEWM_THEME_FILE")"
+    cp -p -- "$THEME_BACKUP" "$ICEWM_THEME_FILE"
+  else
+    rm -f -- "$ICEWM_THEME_FILE"
+  fi
+  rm -f -- "$THEME_BACKUP" "$THEME_STATE_FILE"
+  PREFS_CHANGED=1
+  removed "tema do IceWM revertido ($ICEWM_THEME_FILE)"
+}
+
 reload_icewm_if_needed() {
   if [[ "$PREFS_CHANGED" -eq 1 && "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]] &&
      has_cmd icewm && pgrep -x icewm >/dev/null 2>&1; then
@@ -922,11 +1067,17 @@ wait_for_applet_exit() {
   return 1
 }
 
-applet_has_tray_gtk_env() {
-  local pat="$1" pid
+applet_has_tray_env() {
+  local pat="$1" use_tray_gtk="$2" use_qt_gtk3="$3" pid
   pid="$(pgrep -f "$pat" | head -n 1 || true)"
   [[ -n "$pid" && -r "/proc/$pid/environ" ]] || return 1
-  tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "XDG_CONFIG_HOME=$TRAY_GTK_DIR"
+  if [[ "$use_tray_gtk" == 1 ]]; then
+    tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "XDG_CONFIG_HOME=$TRAY_GTK_DIR" || return 1
+  fi
+  if [[ "$use_qt_gtk3" == 1 ]]; then
+    tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "QT_QPA_PLATFORMTHEME=gtk3" || return 1
+  fi
+  return 0
 }
 
 stop_single_applet() {
@@ -950,12 +1101,13 @@ start_applets() {
     return 0
   fi
 
-  local spec bin pkg pat use_tray_gtk restarted
+  local spec bin pkg pat use_tray_gtk use_qt_gtk3 restarted
   for spec in "${INDICATORS[@]}"; do
-    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
     restarted=0
     if applet_running "$pat"; then
-      if [[ "$use_tray_gtk" == 1 ]] && { [[ "$GTK_CONFIG_CHANGED" -eq 1 ]] || ! applet_has_tray_gtk_env "$pat"; }; then
+      if [[ "$use_tray_gtk" == 1 || "$use_qt_gtk3" == 1 ]] &&
+         { [[ "$GTK_CONFIG_CHANGED" -eq 1 ]] || ! applet_has_tray_env "$pat" "$use_tray_gtk" "$use_qt_gtk3"; }; then
         stop_single_applet "$bin" "$pat"
         restarted=1
       else
@@ -965,11 +1117,15 @@ start_applets() {
     fi
 
     if has_cmd setsid; then
-      if [[ "$use_tray_gtk" == 1 ]]; then
+      if [[ "$use_tray_gtk" == 1 && "$use_qt_gtk3" == 1 ]]; then
+        QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME="$TRAY_GTK_DIR" setsid -f "$bin" </dev/null >/dev/null 2>&1
+      elif [[ "$use_tray_gtk" == 1 ]]; then
         XDG_CONFIG_HOME="$TRAY_GTK_DIR" setsid -f "$bin" </dev/null >/dev/null 2>&1
       else
         setsid -f "$bin" </dev/null >/dev/null 2>&1
       fi
+    elif [[ "$use_tray_gtk" == 1 && "$use_qt_gtk3" == 1 ]]; then
+      QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME="$TRAY_GTK_DIR" nohup "$bin" </dev/null >/dev/null 2>&1 &
     elif [[ "$use_tray_gtk" == 1 ]]; then
       XDG_CONFIG_HOME="$TRAY_GTK_DIR" nohup "$bin" </dev/null >/dev/null 2>&1 &
     else
@@ -978,7 +1134,7 @@ start_applets() {
 
     if wait_for_applet "$pat"; then
       if [[ "$restarted" -eq 1 ]]; then
-        applied "$bin reiniciado com tema GTK da tray"
+        applied "$bin reiniciado com tema da tray"
       else
         applied "$bin iniciado"
       fi
@@ -993,9 +1149,9 @@ stop_applets() {
     return 0
   fi
 
-  local spec bin pkg pat use_tray_gtk
+  local spec bin pkg pat use_tray_gtk use_qt_gtk3
   for spec in "${INDICATORS[@]}"; do
-    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
     if applet_running "$pat" || { [[ "$bin" == "blueman-applet" ]] && applet_running '(^|/)blueman-tray( |$)'; }; then
       stop_single_applet "$bin" "$pat"
       removed "$bin encerrado"
@@ -1010,10 +1166,10 @@ stop_applets() {
 # ---------------------------------------------------------------------------
 
 cmd_status() {
-  local spec bin pkg pat use_tray_gtk
+  local spec bin pkg pat use_tray_gtk use_qt_gtk3
 
   for spec in "${INDICATORS[@]}"; do
-    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
     if has_cmd "$bin"; then
       report ok "binário $bin (pacote $pkg)"
     else
@@ -1037,6 +1193,12 @@ cmd_status() {
     report ok "tema GTK da tray ($TRAY_GTK_SETTINGS)"
   else
     report missing "tema GTK da tray" "ausente ou divergente em $TRAY_GTK_SETTINGS"
+  fi
+
+  if icewm_theme_matches; then
+    report ok "tema do IceWM ($ICEWM_THEME_FILE)"
+  else
+    report missing "tema do IceWM" "ausente ou divergente em $ICEWM_THEME_FILE"
   fi
 
   if prefs_block_matches; then
@@ -1065,10 +1227,10 @@ cmd_status() {
 
   if [[ "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]]; then
     for spec in "${INDICATORS[@]}"; do
-      IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+      IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
       if applet_running "$pat"; then
-        if [[ "$use_tray_gtk" == 1 ]] && ! applet_has_tray_gtk_env "$pat"; then
-          report missing "$bin em execução" "rodando sem XDG_CONFIG_HOME=$TRAY_GTK_DIR"
+        if [[ "$use_tray_gtk" == 1 || "$use_qt_gtk3" == 1 ]] && ! applet_has_tray_env "$pat" "$use_tray_gtk" "$use_qt_gtk3"; then
+          report missing "$bin em execução" "rodando sem variáveis de tema da tray (XDG_CONFIG_HOME/QT_QPA_PLATFORMTHEME)"
         else
           report ok "$bin em execução"
         fi
@@ -1086,6 +1248,7 @@ cmd_enable() {
   apply_xfpm_config
   ensure_tray_icon_theme
   ensure_tray_gtk_config
+  ensure_icewm_theme
   ensure_prefs
   ensure_startup
   remove_legacy_custom_bin
@@ -1097,6 +1260,7 @@ cmd_disable() {
   stop_applets
   remove_startup_block
   remove_prefs_block
+  revert_icewm_theme
   remove_tray_gtk_config
   remove_tray_icon_theme
   revert_xfpm_config
