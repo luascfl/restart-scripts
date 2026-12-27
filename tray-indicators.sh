@@ -14,8 +14,9 @@
 #   help     show this usage text
 #
 # Test overrides:
-#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, XFPM_CONF, STATE_DIR,
-#   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+#   XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
+#   XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
@@ -25,6 +26,8 @@ readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
 readonly TRAY_GTK_DIR="${TRAY_GTK_DIR:-$TARGET_HOME/.config/icewm-tray-gtk}"
 readonly TRAY_GTK_SETTINGS="$TRAY_GTK_DIR/gtk-3.0/settings.ini"
 readonly TRAY_GTK_XFCE_LINK="$TRAY_GTK_DIR/xfce4"
+readonly TRAY_ICON_THEME_NAME="icewm-tray"
+readonly TRAY_ICON_THEME_DIR="${TRAY_ICON_THEME_DIR:-$TARGET_HOME/.local/share/icons/$TRAY_ICON_THEME_NAME}"
 readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml}"
 readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
 readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
@@ -103,8 +106,9 @@ Uso: $SCRIPT_NAME status|enable|disable|help
   help     mostra esta ajuda
 
 Variáveis de ambiente para testes:
-  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, XFPM_CONF, STATE_DIR,
-  TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+  XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
+  XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
 }
 
@@ -378,11 +382,11 @@ revert_xfpm_config() {
 # ---------------------------------------------------------------------------
 
 gen_tray_gtk_settings() {
-  cat <<'EOF'
+  cat <<EOF
 # Managed by tray-indicators.sh for crisp icons on IceWM's light taskbar.
 [Settings]
 gtk-theme-name = Adwaita
-gtk-icon-theme-name = Adwaita
+gtk-icon-theme-name = $TRAY_ICON_THEME_NAME
 EOF
 }
 
@@ -422,6 +426,214 @@ remove_tray_gtk_config() {
   rmdir -- "$TRAY_GTK_DIR/gtk-3.0" 2>/dev/null || true
   rmdir -- "$TRAY_GTK_DIR" 2>/dev/null || true
   removed "tema GTK da tray ($TRAY_GTK_DIR)"
+}
+
+# ---------------------------------------------------------------------------
+# Tema de ícones icewm-tray (bateria no estilo barra vertical do IceAPM)
+# ---------------------------------------------------------------------------
+
+tray_icon_theme_sync() {
+  local mode="$1"
+  "$PYTHON_BIN" - "$TRAY_ICON_THEME_DIR" "$mode" <<'PY'
+import os
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+theme_dir = Path(sys.argv[1])
+mode = sys.argv[2]
+status_dir = theme_dir / "24x24" / "status"
+index_path = theme_dir / "index.theme"
+
+INDEX_TEXT = """[Icon Theme]
+Name=IceWM Tray
+Comment=IceWM APM-style battery icons inheriting Adwaita
+Inherits=Adwaita
+Directories=24x24/status
+
+[24x24/status]
+Size=24
+Context=Status
+Type=Scalable
+MinSize=16
+MaxSize=64
+""".encode("utf-8")
+
+BORDER = (16, 16, 36, 255)      # #101024
+BG = (24, 24, 56, 255)          # #181838
+GREEN = (0, 255, 0, 255)        # #00ff00 (charging / AC / charged)
+YELLOW = (255, 255, 0, 255)     # #ffff00 (discharging)
+RED = (255, 48, 48, 255)        # #ff3030 (critical low discharging)
+TRANSPARENT = (0, 0, 0, 0)
+
+
+def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def render_apm_png(pct: int, color: tuple[int, int, int, int], min_bar: int = 0) -> bytes:
+    width, height = 24, 24
+    fill_h = round(18 * pct / 100)
+    if min_bar > 0 and fill_h < min_bar:
+        fill_h = min_bar
+    elif pct > 0 and fill_h < 1:
+        fill_h = 1
+    if fill_h > 18:
+        fill_h = 18
+    fill_top = 21 - fill_h
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter byte: None
+        for x in range(width):
+            if 6 <= x <= 17 and 2 <= y <= 21:
+                if x in (6, 17) or y in (2, 21):
+                    px = BORDER
+                elif fill_h > 0 and fill_top <= y <= 20:
+                    px = color
+                else:
+                    px = BG
+            else:
+                px = TRANSPARENT
+            raw.extend(px)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=9)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", idat)
+        + png_chunk(b"IEND", b"")
+    )
+
+
+def build_expected_icons() -> dict[str, bytes]:
+    cache: dict[tuple[int, tuple[int, int, int, int], int], bytes] = {}
+
+    def get(pct: int, color: tuple[int, int, int, int], min_bar: int = 0) -> bytes:
+        key = (pct, color, min_bar)
+        if key not in cache:
+            cache[key] = render_apm_png(pct, color, min_bar)
+        return cache[key]
+
+    icons: dict[str, bytes] = {}
+
+    def add_pair(base: str, data: bytes) -> None:
+        icons[f"{base}-symbolic.png"] = data
+        icons[f"{base}.png"] = data
+
+    for level in range(0, 101, 10):
+        dis_color = RED if level <= 10 else YELLOW
+        add_pair(f"battery-level-{level}", get(level, dis_color, 0))
+        add_pair(f"battery-level-{level}-charging", get(level, GREEN, 1))
+
+    add_pair("battery-level-100-charged", get(100, GREEN, 0))
+
+    semantics = {
+        "battery-empty": (0, RED, 0),
+        "battery-empty-charging": (10, GREEN, 1),
+        "battery-caution": (15, RED, 0),
+        "battery-caution-charging": (20, GREEN, 1),
+        "battery-low": (30, YELLOW, 0),
+        "battery-low-charging": (35, GREEN, 1),
+        "battery-good": (65, YELLOW, 0),
+        "battery-good-charging": (65, GREEN, 1),
+        "battery-full": (95, YELLOW, 0),
+        "battery-full-charging": (95, GREEN, 1),
+        "battery-full-charged": (100, GREEN, 0),
+        "ac-adapter": (100, GREEN, 0),
+        "battery-missing": (0, BG, 0),
+    }
+    for base, (pct, color, min_bar) in semantics.items():
+        add_pair(base, get(pct, color, min_bar))
+
+    return icons
+
+
+def atomic_write(path: Path, content: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(content)
+    os.chmod(tmp, 0o644)
+    tmp.replace(path)
+
+
+expected_icons = build_expected_icons()
+
+if mode == "check":
+    if not index_path.is_file() or index_path.read_bytes() != INDEX_TEXT:
+        sys.exit(1)
+    for name, data in expected_icons.items():
+        p = status_dir / name
+        if not p.is_file() or p.read_bytes() != data:
+            sys.exit(1)
+    sys.exit(0)
+
+if mode == "apply":
+    changed = False
+    status_dir.mkdir(parents=True, exist_ok=True)
+    if not index_path.is_file() or index_path.read_bytes() != INDEX_TEXT:
+        atomic_write(index_path, INDEX_TEXT)
+        changed = True
+    for name, data in expected_icons.items():
+        p = status_dir / name
+        if not p.is_file() or p.read_bytes() != data:
+            atomic_write(p, data)
+            changed = True
+    print("changed" if changed else "unchanged")
+    sys.exit(0)
+
+if mode == "clean":
+    removed_any = False
+    for name in expected_icons:
+        p = status_dir / name
+        if p.exists() or p.is_symlink():
+            p.unlink()
+            removed_any = True
+    for extra in (index_path, theme_dir / "icon-theme.cache"):
+        if extra.exists() or extra.is_symlink():
+            extra.unlink()
+            removed_any = True
+    for d in (status_dir, theme_dir / "24x24", theme_dir):
+        try:
+            d.rmdir()
+            removed_any = True
+        except OSError:
+            pass
+    print("removed" if removed_any else "absent")
+    sys.exit(0)
+
+raise SystemExit(f"invalid mode: {mode}")
+PY
+}
+
+tray_icon_theme_matches() {
+  tray_icon_theme_sync check
+}
+
+ensure_tray_icon_theme() {
+  local result
+  result="$(tray_icon_theme_sync apply)"
+  if [[ "$result" == "changed" ]]; then
+    if has_cmd gtk-update-icon-cache; then
+      gtk-update-icon-cache -f -t "$TRAY_ICON_THEME_DIR" >/dev/null 2>&1 || true
+    fi
+    GTK_CONFIG_CHANGED=1
+    applied "tema de ícones IceWM APM ($TRAY_ICON_THEME_DIR)"
+  else
+    already "tema de ícones IceWM APM ($TRAY_ICON_THEME_DIR)"
+  fi
+}
+
+remove_tray_icon_theme() {
+  local result
+  result="$(tray_icon_theme_sync clean)"
+  if [[ "$result" == "removed" ]]; then
+    removed "tema de ícones IceWM APM ($TRAY_ICON_THEME_DIR)"
+  else
+    already_off "tema de ícones IceWM APM"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -803,6 +1015,12 @@ cmd_status() {
     report missing "configuração do xfce4-power-manager" "ausente ou divergente"
   fi
 
+  if tray_icon_theme_matches; then
+    report ok "tema de ícones IceWM APM ($TRAY_ICON_THEME_DIR)"
+  else
+    report missing "tema de ícones IceWM APM" "ausente ou divergente em $TRAY_ICON_THEME_DIR"
+  fi
+
   if tray_gtk_config_matches; then
     report ok "tema GTK da tray ($TRAY_GTK_SETTINGS)"
   else
@@ -854,6 +1072,7 @@ cmd_status() {
 cmd_enable() {
   ensure_packages
   apply_xfpm_config
+  ensure_tray_icon_theme
   ensure_tray_gtk_config
   ensure_prefs
   ensure_startup
@@ -867,6 +1086,7 @@ cmd_disable() {
   remove_startup_block
   remove_prefs_block
   remove_tray_gtk_config
+  remove_tray_icon_theme
   revert_xfpm_config
   reload_icewm_if_needed
 }
