@@ -14,13 +14,14 @@
 #   help     show this usage text
 #
 # Test overrides:
-#   TARGET_HOME, ICEWM_STARTUP, XFPM_CONF, STATE_DIR,
+#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, XFPM_CONF, STATE_DIR,
 #   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
 readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
+readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
 readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml}"
 readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
 readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
@@ -56,6 +57,7 @@ readonly -a XFPM_PROPS=(
 )
 
 APT_UPDATED=0
+PREFS_CHANGED=0
 STATUS_FAIL=0
 temp_file=""
 
@@ -97,7 +99,7 @@ Uso: $SCRIPT_NAME status|enable|disable|help
   help     mostra esta ajuda
 
 Variáveis de ambiente para testes:
-  TARGET_HOME, ICEWM_STARTUP, XFPM_CONF, STATE_DIR,
+  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, XFPM_CONF, STATE_DIR,
   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
 }
@@ -512,6 +514,108 @@ remove_legacy_custom_bin() {
 }
 
 # ---------------------------------------------------------------------------
+# Preferências do IceWM (oculta a barrinha nativa IceAPM)
+# ---------------------------------------------------------------------------
+
+gen_prefs_block() {
+  cat <<EOF
+$BEGIN_MARKER
+TaskBarShowAPMAuto=0
+TaskBarShowAPMStatus=0
+$END_MARKER
+EOF
+}
+
+extract_prefs_block() {
+  [[ -f "$PREFS_FILE" ]] || return 0
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { inside = 1 }
+    inside { print }
+    inside && $0 == end { inside = 0 }
+  ' "$PREFS_FILE"
+}
+
+prefs_block_matches() {
+  [[ "$(extract_prefs_block)" == "$(gen_prefs_block)" ]]
+}
+
+prefs_block_present() {
+  [[ -n "$(extract_prefs_block)" ]]
+}
+
+strip_prefs_block() {
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { in_managed = 1; next }
+    in_managed {
+      if ($0 == end) in_managed = 0
+      next
+    }
+    { lines[++n] = $0 }
+    END {
+      while (n > 0 && lines[n] == "") n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$PREFS_FILE"
+}
+
+ensure_prefs() {
+  local backup_file
+  [[ ! -L "$PREFS_FILE" ]] || die "recusa alterar preferências simbólicas: $PREFS_FILE"
+
+  if prefs_block_matches; then
+    already "preferências do IceWM sem bateria nativa ($PREFS_FILE)"
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "$PREFS_FILE")"
+  [[ -f "$PREFS_FILE" ]] || : >"$PREFS_FILE"
+
+  backup_file="${PREFS_FILE}.tray-indicators.orig"
+  [[ -e "$backup_file" ]] || cp -- "$PREFS_FILE" "$backup_file"
+
+  temp_file="$(mktemp "$(dirname -- "$PREFS_FILE")/.preferences.XXXXXX")"
+  if [[ -s "$PREFS_FILE" ]]; then
+    strip_prefs_block >"$temp_file"
+    if [[ -s "$temp_file" ]]; then
+      printf '\n' >>"$temp_file"
+    fi
+  fi
+  gen_prefs_block >>"$temp_file"
+  chmod 0644 "$temp_file"
+  mv -f -- "$temp_file" "$PREFS_FILE"
+  temp_file=""
+
+  prefs_block_matches || die "falha ao gravar bloco gerenciado em $PREFS_FILE"
+  PREFS_CHANGED=1
+  applied "preferências do IceWM sem bateria nativa ($PREFS_FILE)"
+}
+
+remove_prefs_block() {
+  if ! prefs_block_present; then
+    already_off "preferências do IceWM"
+    return 0
+  fi
+  [[ ! -L "$PREFS_FILE" ]] || die "recusa alterar preferências simbólicas: $PREFS_FILE"
+
+  temp_file="$(mktemp "$(dirname -- "$PREFS_FILE")/.preferences.XXXXXX")"
+  strip_prefs_block >"$temp_file"
+  chmod --reference="$PREFS_FILE" "$temp_file"
+  mv -f -- "$temp_file" "$PREFS_FILE"
+  temp_file=""
+  PREFS_CHANGED=1
+  removed "bloco de preferências do IceWM ($PREFS_FILE)"
+}
+
+reload_icewm_if_needed() {
+  if [[ "$PREFS_CHANGED" -eq 1 && "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]] &&
+     has_cmd icewm && pgrep -x icewm >/dev/null 2>&1; then
+    icewm --restart >/dev/null 2>&1 || true
+    sleep 1
+    applied "IceWM recarregado (icewm --restart)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Processos em execução (X11)
 # ---------------------------------------------------------------------------
 
@@ -590,6 +694,12 @@ cmd_status() {
     report missing "configuração do xfce4-power-manager" "ausente ou divergente"
   fi
 
+  if prefs_block_matches; then
+    report ok "preferências do IceWM sem bateria nativa ($PREFS_FILE)"
+  else
+    report missing "preferências do IceWM sem bateria nativa" "bloco ausente ou divergente em $PREFS_FILE"
+  fi
+
   if startup_block_matches; then
     report ok "bloco no startup do IceWM ($STARTUP_FILE)"
   else
@@ -625,15 +735,19 @@ cmd_status() {
 cmd_enable() {
   ensure_packages
   apply_xfpm_config
+  ensure_prefs
   ensure_startup
   remove_legacy_custom_bin
+  reload_icewm_if_needed
   start_applets
 }
 
 cmd_disable() {
   stop_applets
   remove_startup_block
+  remove_prefs_block
   revert_xfpm_config
+  reload_icewm_if_needed
 }
 
 main() {
