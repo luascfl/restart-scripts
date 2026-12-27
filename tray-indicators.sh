@@ -14,8 +14,7 @@
 #   help     show this usage text
 #
 # Test overrides:
-#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, ICEWM_THEME_FILE,
-#   ICEWM_DARK_THEME, ICEWM_LIGHT_THEME, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
 #   TRAY_COLOR_SCHEME, XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME,
 #   APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
@@ -24,9 +23,6 @@ readonly SCRIPT_NAME="$(basename "$0")"
 readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
 readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
 readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
-readonly ICEWM_THEME_FILE="${ICEWM_THEME_FILE:-$TARGET_HOME/.icewm/theme}"
-readonly ICEWM_DARK_THEME="${ICEWM_DARK_THEME:-Infadel2/default.theme}"
-readonly ICEWM_LIGHT_THEME="${ICEWM_LIGHT_THEME:-default/default.theme}"
 readonly TRAY_GTK_DIR="${TRAY_GTK_DIR:-$TARGET_HOME/.config/icewm-tray-gtk}"
 readonly TRAY_GTK_SETTINGS="$TRAY_GTK_DIR/gtk-3.0/settings.ini"
 readonly TRAY_GTK_XFCE_LINK="$TRAY_GTK_DIR/xfce4"
@@ -38,8 +34,6 @@ readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchann
 readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
 readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
 readonly XFPM_BACKUP="$STATE_DIR/xfce4-power-manager.xml.orig"
-readonly THEME_STATE_FILE="$STATE_DIR/tray-indicators-theme.state"
-readonly THEME_BACKUP="$STATE_DIR/icewm-theme.orig"
 readonly LEGACY_TRAY_BIN="$TARGET_HOME/.local/bin/tray-indicators"
 readonly SKIP_RUNTIME="${TRAY_INDICATORS_SKIP_RUNTIME:-0}"
 readonly APT_GET_BIN="${APT_GET_BIN:-apt-get}"
@@ -114,8 +108,7 @@ Uso: $SCRIPT_NAME status|enable|disable|help
   help     mostra esta ajuda
 
 Variáveis de ambiente para testes:
-  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, ICEWM_THEME_FILE,
-  ICEWM_DARK_THEME, ICEWM_LIGHT_THEME, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
+  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
   TRAY_COLOR_SCHEME (auto|dark|light), XFPM_CONF, STATE_DIR,
   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
@@ -706,19 +699,16 @@ $BEGIN_MARKER
 sync_icewm_tray_gtk_theme() {
   _theme='Breeze'
   _dark=0
-  _icewm_theme='$ICEWM_LIGHT_THEME'
   _scheme="\$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
   case "\$_scheme" in
-    *prefer-dark*) _theme='Breeze-Dark'; _dark=1; _icewm_theme='$ICEWM_DARK_THEME' ;;
-    *prefer-light*) _theme='Breeze'; _dark=0; _icewm_theme='$ICEWM_LIGHT_THEME' ;;
-    *) grep -qiE '^gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*(1|true)\$|^gtk-theme-name[[:space:]]*=[[:space:]]*.*dark' '$TARGET_HOME/.config/gtk-3.0/settings.ini' 2>/dev/null && { _theme='Breeze-Dark'; _dark=1; _icewm_theme='$ICEWM_DARK_THEME'; } || true ;;
+    *prefer-dark*) _theme='Breeze-Dark'; _dark=1 ;;
+    *prefer-light*) _theme='Breeze'; _dark=0 ;;
+    *) grep -qiE '^gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*(1|true)\$|^gtk-theme-name[[:space:]]*=[[:space:]]*.*dark' '$TARGET_HOME/.config/gtk-3.0/settings.ini' 2>/dev/null && { _theme='Breeze-Dark'; _dark=1; } || true ;;
   esac
   mkdir -p '$TRAY_GTK_DIR/gtk-3.0'
   printf '# Managed by tray-indicators.sh for crisp icons and automatic dark/light menus on IceWM.\n[Settings]\ngtk-theme-name = %s\ngtk-application-prefer-dark-theme = %s\ngtk-icon-theme-name = $TRAY_ICON_THEME_NAME\ngtk-font-name = Ubuntu 11\ngtk-cursor-theme-name = breeze_cursors\ngtk-cursor-theme-size = 16\n' "\$_theme" "\$_dark" >'$TRAY_GTK_SETTINGS'
   ln -sfn '$TARGET_HOME/.config/xfce4' '$TRAY_GTK_XFCE_LINK'
   ln -sfn '$TARGET_HOME/.config/nm-tray' '$TRAY_GTK_NMTRAY_LINK'
-  mkdir -p "\$(dirname -- '$ICEWM_THEME_FILE')"
-  printf 'Theme="%s"\n' "\$_icewm_theme" >'$ICEWM_THEME_FILE'
 }
 start_icewm_tray_indicator() {
   _bin="\$1"
@@ -967,68 +957,6 @@ remove_prefs_block() {
   removed "bloco de preferências do IceWM ($PREFS_FILE)"
 }
 
-gen_icewm_theme() {
-  local scheme
-  scheme="$(resolve_color_scheme)"
-  if [[ "$scheme" == "dark" ]]; then
-    printf 'Theme="%s"\n' "$ICEWM_DARK_THEME"
-  else
-    printf 'Theme="%s"\n' "$ICEWM_LIGHT_THEME"
-  fi
-}
-
-icewm_theme_matches() {
-  [[ -f "$ICEWM_THEME_FILE" ]] && gen_icewm_theme | cmp -s - "$ICEWM_THEME_FILE"
-}
-
-ensure_icewm_theme() {
-  [[ ! -L "$ICEWM_THEME_FILE" ]] || die "recusa alterar tema simbólico: $ICEWM_THEME_FILE"
-
-  if icewm_theme_matches; then
-    already "tema do IceWM ($ICEWM_THEME_FILE)"
-    return 0
-  fi
-
-  mkdir -p -- "$STATE_DIR" "$(dirname -- "$ICEWM_THEME_FILE")"
-  if [[ ! -f "$THEME_STATE_FILE" ]]; then
-    if [[ -f "$ICEWM_THEME_FILE" ]]; then
-      cp -p -- "$ICEWM_THEME_FILE" "$THEME_BACKUP"
-      printf 'icewm_theme_existed=1\n' >"$THEME_STATE_FILE"
-    else
-      printf 'icewm_theme_existed=0\n' >"$THEME_STATE_FILE"
-    fi
-  fi
-
-  temp_file="$(mktemp "$(dirname -- "$ICEWM_THEME_FILE")/.theme.XXXXXX")"
-  gen_icewm_theme >"$temp_file"
-  chmod 0644 "$temp_file"
-  mv -f -- "$temp_file" "$ICEWM_THEME_FILE"
-  temp_file=""
-
-  icewm_theme_matches || die "falha ao validar $ICEWM_THEME_FILE"
-  PREFS_CHANGED=1
-  applied "tema do IceWM ($ICEWM_THEME_FILE, modo=$(resolve_color_scheme))"
-}
-
-revert_icewm_theme() {
-  local existed=""
-  if [[ ! -f "$THEME_STATE_FILE" ]]; then
-    already_off "tema do IceWM"
-    return 0
-  fi
-
-  existed="$(sed -n 's/^icewm_theme_existed=//p' "$THEME_STATE_FILE" | head -n 1)"
-  if [[ "$existed" == "1" && -f "$THEME_BACKUP" ]]; then
-    mkdir -p -- "$(dirname -- "$ICEWM_THEME_FILE")"
-    cp -p -- "$THEME_BACKUP" "$ICEWM_THEME_FILE"
-  else
-    rm -f -- "$ICEWM_THEME_FILE"
-  fi
-  rm -f -- "$THEME_BACKUP" "$THEME_STATE_FILE"
-  PREFS_CHANGED=1
-  removed "tema do IceWM revertido ($ICEWM_THEME_FILE)"
-}
-
 reload_icewm_if_needed() {
   if [[ "$PREFS_CHANGED" -eq 1 && "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]] &&
      has_cmd icewm && pgrep -x icewm >/dev/null 2>&1; then
@@ -1195,12 +1123,6 @@ cmd_status() {
     report missing "tema GTK da tray" "ausente ou divergente em $TRAY_GTK_SETTINGS"
   fi
 
-  if icewm_theme_matches; then
-    report ok "tema do IceWM ($ICEWM_THEME_FILE)"
-  else
-    report missing "tema do IceWM" "ausente ou divergente em $ICEWM_THEME_FILE"
-  fi
-
   if prefs_block_matches; then
     report ok "preferências do IceWM sem bateria nativa ($PREFS_FILE)"
   else
@@ -1248,7 +1170,6 @@ cmd_enable() {
   apply_xfpm_config
   ensure_tray_icon_theme
   ensure_tray_gtk_config
-  ensure_icewm_theme
   ensure_prefs
   ensure_startup
   remove_legacy_custom_bin
@@ -1260,7 +1181,6 @@ cmd_disable() {
   stop_applets
   remove_startup_block
   remove_prefs_block
-  revert_icewm_theme
   remove_tray_gtk_config
   remove_tray_icon_theme
   revert_xfpm_config
