@@ -1,25 +1,33 @@
 #!/usr/bin/env bash
-# Manages ready-made APT system tray indicators for IceWM:
+# Unified IceWM tray indicator and Dunst notification toolkit:
 #   - nm-tray (network)
 #   - pnmixer (volume)
 #   - blueman-applet (Bluetooth, package blueman)
 #   - xfce4-power-manager (battery, brightness, presentation mode)
+#   - DiscoverNotifier (software update indicator, package plasma-discover-notifier)
+#   - dunst-notify (Dunst history tray icon, popup click config, daemon switch, QTerminal notifier)
 #
 # Subcommands:
-#   status   read-only health check ([ok] or [missing] per component)
-#   enable   install missing APT packages, configure xfce4-power-manager,
-#            update IceWM startup block, and launch applets on DISPLAY
-#   disable  stop managed applets, remove startup block, revert managed
-#            xfce4-power-manager config (keeps APT packages installed)
-#   help     show this usage text
+#   status       read-only health check ([ok] or [missing] per component)
+#   enable       install missing APT packages, configure applets/Dunst/Discover,
+#                update the single IceWM startup block, and launch on DISPLAY
+#   disable      stop managed applets, remove startup/preferences/config files,
+#                and revert managed xfce4-power-manager config (keeps APT packages)
+#   to-dunst     switch LXQt notification daemon to dunst
+#   to-lxqt      restore lxqt-notificationd as the LXQt notification daemon
+#   tray         run the GTK Dunst notification history tray icon (alias: dunst-tray)
+#   notify       send a QTerminal notification whose click focuses QTerminal
+#   help         show this usage text
 #
 # Test overrides:
 #   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
-#   TRAY_COLOR_SCHEME, XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME,
-#   APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+#   TRAY_COLOR_SCHEME, DISCOVER_NOTIFIER_BIN, DISCOVER_GTK_DIR, TRAY_PYTHON,
+#   XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
+#   XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
+readonly SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
 readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
 readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
@@ -39,6 +47,32 @@ readonly SKIP_RUNTIME="${TRAY_INDICATORS_SKIP_RUNTIME:-0}"
 readonly APT_GET_BIN="${APT_GET_BIN:-apt-get}"
 readonly XFCONF_QUERY_BIN="${XFCONF_QUERY_BIN:-xfconf-query}"
 readonly PYTHON_BIN="${PYTHON_BIN:-python3}"
+readonly TRAY_PYTHON="${TRAY_PYTHON:-/usr/bin/python3}"
+
+readonly DISCOVER_PKG="plasma-discover-notifier"
+readonly DISCOVER_BIN="${DISCOVER_NOTIFIER_BIN:-/usr/lib/x86_64-linux-gnu/libexec/DiscoverNotifier}"
+readonly DISCOVER_PROCESS_PATTERN='/DiscoverNotifier( |$)'
+readonly DISCOVER_GTK_DIR="${DISCOVER_GTK_DIR:-$TARGET_HOME/.config/icewm-discover-gtk}"
+readonly DISCOVER_GTK_SETTINGS="$DISCOVER_GTK_DIR/gtk-3.0/settings.ini"
+readonly DISCOVER_RC_LINK="$DISCOVER_GTK_DIR/discoverrc"
+readonly LEGACY_DISCOVER_MARKER="# Discover's packaged autostart is limited to KDE sessions. Start its update"
+
+readonly DUNST_PKG="dunst"
+readonly INSTALLED_DUNST_BIN="$TARGET_HOME/.local/bin/dunst-notify"
+readonly LEGACY_DUNST_TRAY_BIN="$TARGET_HOME/.local/bin/dunst-tray-history"
+readonly LEGACY_DUNST_NOTIFIER_BIN="$TARGET_HOME/.local/bin/notify-qterminal"
+readonly POPUP_CLICKS_CONFIG="$TARGET_HOME/.config/dunst/dunstrc.d/90-popup-clicks.conf"
+# The indicator runs as `python3 -c <code> dunst-notify-tray`; this trailing arg identifies it.
+readonly DUNST_TRAY_ARGV_MARKER="dunst-notify-tray"
+readonly DUNST_TRAY_PROCESS_PATTERN=" ${DUNST_TRAY_ARGV_MARKER}\$"
+readonly LEGACY_DUNST_TRAY_PATTERN="${LEGACY_DUNST_TRAY_BIN}( |\$)"
+readonly LEGACY_DUNST_BEGIN="# BEGIN dunst tray history"
+readonly LEGACY_DUNST_END="# END dunst tray history"
+
+readonly SYSTEM_LXQT_AUTOSTART="/etc/xdg/autostart/lxqt-notifications.desktop"
+readonly USER_AUTOSTART_DIR="${TARGET_HOME}/.config/autostart"
+readonly USER_LXQT_AUTOSTART="${USER_AUTOSTART_DIR}/lxqt-notifications.desktop"
+readonly USER_DUNST_AUTOSTART="${USER_AUTOSTART_DIR}/dunst.desktop"
 
 readonly BEGIN_MARKER="# BEGIN icewm tray indicators"
 readonly END_MARKER="# END icewm tray indicators"
@@ -67,6 +101,8 @@ readonly -a XFPM_PROPS=(
 APT_UPDATED=0
 PREFS_CHANGED=0
 GTK_CONFIG_CHANGED=0
+DISCOVER_GTK_CHANGED=0
+DUNST_BIN_CHANGED=0
 STATUS_FAIL=0
 temp_file=""
 
@@ -96,21 +132,27 @@ report() {
 
 usage() {
   cat <<EOF
-Uso: $SCRIPT_NAME status|enable|disable|help
+Uso: $SCRIPT_NAME status|enable|disable|to-dunst|to-lxqt|tray|notify|help
 
-  status   verifica pacotes/binários, configuração do xfce4-power-manager, bloco
-           no startup do IceWM e processos em execução (somente leitura)
-  enable   instala pacotes APT ausentes (sem Snap), configura o
-           xfce4-power-manager respeitando keep-lid.conf, atualiza o bloco no
-           startup do IceWM e inicia os indicadores no DISPLAY atual
-  disable  para os indicadores gerenciados, remove o bloco do startup e reverte
-           a configuração do xfce4-power-manager (mantém os pacotes APT)
-  help     mostra esta ajuda
+  status       verifica pacotes/binários, xfce4-power-manager, DiscoverNotifier,
+               Dunst, bloco unificado no startup do IceWM e processos (leitura)
+  enable       instala pacotes APT ausentes (sem Snap), configura os indicadores,
+               o DiscoverNotifier e o Dunst, atualiza o bloco no startup do
+               IceWM e inicia os indicadores no DISPLAY atual
+  disable      para os indicadores gerenciados, remove o bloco do startup e os
+               arquivos gerenciados e reverte o xfce4-power-manager (mantém APT)
+  to-dunst     troca o daemon de notificações do LXQt para o dunst
+  to-lxqt      restaura o lxqt-notificationd
+  tray         executa o indicador do histórico do Dunst (alias: dunst-tray)
+  notify "Título" ["Mensagem"]
+               envia notificação que foca o QTerminal ao clicar
+  help         mostra esta ajuda
 
 Variáveis de ambiente para testes:
   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, TRAY_ICON_THEME_DIR,
-  TRAY_COLOR_SCHEME (auto|dark|light), XFPM_CONF, STATE_DIR,
-  TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+  TRAY_COLOR_SCHEME (auto|dark|light), DISCOVER_NOTIFIER_BIN, DISCOVER_GTK_DIR,
+  TRAY_PYTHON, XFPM_CONF, STATE_DIR, TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN,
+  XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
 }
 
@@ -143,7 +185,7 @@ ensure_apt_updated_once() {
 
 ensure_packages() {
   local spec bin pkg pat use_tray_gtk use_qt_gtk3
-  local -a missing_pkgs=() missing_bins=()
+  local -a missing_pkgs=() missing_checks=() missing_labels=()
 
   for spec in "${INDICATORS[@]}"; do
     IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
@@ -151,9 +193,26 @@ ensure_packages() {
       already "pacote $pkg ($bin)"
     else
       missing_pkgs+=("$pkg")
-      missing_bins+=("$bin")
+      missing_checks+=("cmd:$bin")
+      missing_labels+=("$bin")
     fi
   done
+
+  if [[ -x "$DISCOVER_BIN" ]]; then
+    already "pacote $DISCOVER_PKG ($DISCOVER_BIN)"
+  else
+    missing_pkgs+=("$DISCOVER_PKG")
+    missing_checks+=("exe:$DISCOVER_BIN")
+    missing_labels+=("$DISCOVER_BIN")
+  fi
+
+  if has_cmd dunstctl; then
+    already "pacote $DUNST_PKG (dunstctl)"
+  else
+    missing_pkgs+=("$DUNST_PKG")
+    missing_checks+=("cmd:dunstctl")
+    missing_labels+=("dunstctl")
+  fi
 
   [[ "${#missing_pkgs[@]}" -gt 0 ]] || return 0
 
@@ -161,12 +220,17 @@ ensure_packages() {
   ensure_apt_updated_once
   root_cmd env DEBIAN_FRONTEND=noninteractive "$APT_GET_BIN" install -y --no-install-recommends "${missing_pkgs[@]}"
 
-  local i
+  local i check label
   for i in "${!missing_pkgs[@]}"; do
-    bin="${missing_bins[$i]}"
     pkg="${missing_pkgs[$i]}"
-    has_cmd "$bin" || die "instalação de $pkg não disponibilizou $bin"
-    applied "pacote $pkg instalado ($bin)"
+    check="${missing_checks[$i]}"
+    label="${missing_labels[$i]}"
+    if [[ "$check" == exe:* ]]; then
+      [[ -x "${check#exe:}" ]] || die "instalação de $pkg não disponibilizou $label"
+    else
+      has_cmd "${check#cmd:}" || die "instalação de $pkg não disponibilizou $label"
+    fi
+    applied "pacote $pkg instalado ($label)"
   done
 }
 
@@ -482,6 +546,70 @@ remove_tray_gtk_config() {
 }
 
 # ---------------------------------------------------------------------------
+# Tema GTK3 isolado do DiscoverNotifier (ícones oxygen + escuro/claro)
+# ---------------------------------------------------------------------------
+
+gen_discover_gtk_settings() {
+  local scheme gtk_theme prefer_dark
+  scheme="$(resolve_color_scheme)"
+  if [[ "$scheme" == "dark" ]]; then
+    gtk_theme="Breeze-Dark"
+    prefer_dark="1"
+  else
+    gtk_theme="Breeze"
+    prefer_dark="0"
+  fi
+  cat <<EOF
+# Managed by tray-indicators.sh so DiscoverNotifier resolves update-* icons under IceWM.
+[Settings]
+gtk-theme-name = $gtk_theme
+gtk-application-prefer-dark-theme = $prefer_dark
+gtk-icon-theme-name = oxygen
+gtk-font-name = Ubuntu 11
+gtk-cursor-theme-name = breeze_cursors
+gtk-cursor-theme-size = 16
+EOF
+}
+
+discover_gtk_config_matches() {
+  [[ -f "$DISCOVER_GTK_SETTINGS" ]] &&
+    gen_discover_gtk_settings | cmp -s - "$DISCOVER_GTK_SETTINGS" &&
+    [[ -L "$DISCOVER_RC_LINK" ]] &&
+    [[ "$(readlink -- "$DISCOVER_RC_LINK")" == "$TARGET_HOME/.config/discoverrc" ]]
+}
+
+ensure_discover_gtk_config() {
+  if discover_gtk_config_matches; then
+    already "tema GTK do Discover ($DISCOVER_GTK_SETTINGS)"
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "$DISCOVER_GTK_SETTINGS")"
+  temp_file="$(mktemp "${DISCOVER_GTK_SETTINGS}.tmp.XXXXXX")"
+  gen_discover_gtk_settings >"$temp_file"
+  chmod 0644 "$temp_file"
+  mv -f -- "$temp_file" "$DISCOVER_GTK_SETTINGS"
+  temp_file=""
+
+  ln -sfn -- "$TARGET_HOME/.config/discoverrc" "$DISCOVER_RC_LINK"
+  discover_gtk_config_matches || die "falha ao validar $DISCOVER_GTK_SETTINGS"
+  DISCOVER_GTK_CHANGED=1
+  applied "tema GTK do Discover ($DISCOVER_GTK_SETTINGS, modo=$(resolve_color_scheme))"
+}
+
+remove_discover_gtk_config() {
+  if [[ ! -d "$DISCOVER_GTK_DIR" && ! -e "$DISCOVER_GTK_SETTINGS" && ! -L "$DISCOVER_RC_LINK" ]]; then
+    already_off "tema GTK do Discover"
+    return 0
+  fi
+
+  rm -f -- "$DISCOVER_GTK_SETTINGS" "$DISCOVER_RC_LINK"
+  rmdir -- "$DISCOVER_GTK_DIR/gtk-3.0" 2>/dev/null || true
+  rmdir -- "$DISCOVER_GTK_DIR" 2>/dev/null || true
+  removed "tema GTK do Discover ($DISCOVER_GTK_DIR)"
+}
+
+# ---------------------------------------------------------------------------
 # Tema de ícones icewm-tray (bateria no estilo barra vertical do IceAPM)
 # ---------------------------------------------------------------------------
 
@@ -690,7 +818,475 @@ remove_tray_icon_theme() {
 }
 
 # ---------------------------------------------------------------------------
-# Bloco gerenciado no startup do IceWM
+# Dunst: notificador QTerminal, ícone de histórico da tray, popup e daemon
+# ---------------------------------------------------------------------------
+
+cmd_notify() {
+  local summary="${1:?Uso: ${SCRIPT_NAME} notify \"Título\" [\"Mensagem\"]}"
+  local body="${2:-}"
+
+  if has_cmd dunstify; then
+    (
+      action="$(dunstify -a QTerminal -A 'focus,Focus QTerminal' --block "$summary" "$body" 2>/dev/null || true)"
+      if [[ "$action" == "focus" ]] && has_cmd wmctrl; then
+        wmctrl -xa qterminal.qterminal >/dev/null 2>&1 || true
+      fi
+    ) >/dev/null 2>&1 &
+  else
+    notify-send --app-name=QTerminal "$summary" "$body"
+  fi
+}
+
+DUNST_TRAY_PY=$(cat <<'PYTHON'
+"""Expose Dunst notification history from an IceWM tray icon."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+
+DUNSTCTL = "dunstctl"
+MAX_VISIBLE_NOTIFICATIONS = 10
+REFRESH_SECONDS = 5
+
+QTERMINAL_APP_NAMES = frozenset({"qterminal"})
+QTERMINAL_WINDOW_CLASS = "qterminal.qterminal"
+
+
+def run_dunstctl(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [DUNSTCTL, *args],
+        check=False,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def activate_qterminal() -> bool:
+    wmctrl = shutil.which("wmctrl")
+    if wmctrl is None:
+        return False
+
+    return (
+        subprocess.run(
+            [wmctrl, "-xa", QTERMINAL_WINDOW_CLASS],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def compact(value: Any, limit: int = 72) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+def unpack_dbus_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        if set(value) == {"type", "data"}:
+            return unpack_dbus_value(value["data"])
+        return {key: unpack_dbus_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [unpack_dbus_value(item) for item in value]
+    return value
+
+
+class DunstTrayHistory:
+    def __init__(self) -> None:
+        self.icon = Gtk.StatusIcon.new_from_icon_name("dialog-information")
+        self.icon.set_visible(True)
+        self.icon.connect("activate", self.show_menu)
+        self.icon.connect("popup-menu", self.show_menu)
+        GLib.timeout_add_seconds(REFRESH_SECONDS, self.refresh)
+        self.refresh()
+
+    def history(self) -> list[dict[str, Any]]:
+        result = run_dunstctl("history")
+        if result.returncode != 0:
+            print(f"dunstctl history failed: {result.stderr.strip()}", file=sys.stderr)
+            return []
+        try:
+            entries = unpack_dbus_value(json.loads(result.stdout))
+        except json.JSONDecodeError as error:
+            print(f"dunst history is not valid JSON: {error}", file=sys.stderr)
+            return []
+        while isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], list):
+            entries = entries[0]
+        if not isinstance(entries, list):
+            return []
+        valid = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), int)]
+        return sorted(valid, key=lambda entry: entry["id"], reverse=True)
+
+    def refresh(self) -> bool:
+        count = len(self.history())
+        self.icon.set_from_icon_name("mail-unread" if count else "mail-read")
+        self.icon.set_tooltip_text(
+            f"Notificações: {count}. Clique para abrir o histórico."
+            if count
+            else "Sem notificações pendentes."
+        )
+        return True
+
+    def show_menu(self, *_args: object) -> None:
+        menu = Gtk.Menu()
+        entries = self.history()
+
+        heading = Gtk.MenuItem(label=f"Notificações pendentes: {len(entries)}")
+        heading.set_sensitive(False)
+        menu.append(heading)
+        menu.append(Gtk.SeparatorMenuItem())
+
+        if entries:
+            for entry in entries[:MAX_VISIBLE_NOTIFICATIONS]:
+                self.add_notification_item(menu, entry)
+            if len(entries) > MAX_VISIBLE_NOTIFICATIONS:
+                remaining = Gtk.MenuItem(label=f"… e mais {len(entries) - MAX_VISIBLE_NOTIFICATIONS}")
+                remaining.set_sensitive(False)
+                menu.append(remaining)
+        else:
+            empty = Gtk.MenuItem(label="Nenhuma notificação no histórico")
+            empty.set_sensitive(False)
+            menu.append(empty)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        clear = Gtk.MenuItem(label="Marcar todas como lidas")
+        clear.set_sensitive(bool(entries))
+        clear.connect("activate", self.clear_history)
+        menu.append(clear)
+
+        paused = run_dunstctl("is-paused").stdout.strip() == "true"
+        dnd = Gtk.MenuItem(label="Desativar não perturbe" if paused else "Ativar não perturbe")
+        dnd.connect("activate", self.toggle_dnd)
+        menu.append(dnd)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        quit_item = Gtk.MenuItem(label="Encerrar indicador")
+        quit_item.connect("activate", self.quit)
+        menu.append(quit_item)
+
+        menu.show_all()
+        menu.popup_at_pointer(None)
+
+    def add_notification_item(self, menu: Gtk.Menu, entry: dict[str, Any]) -> None:
+        summary = compact(entry.get("summary") or entry.get("appname") or "Sem título")
+        body = compact(entry.get("body"), limit=160)
+        label = summary if not body else f"{summary}\n{body}"
+
+        item = Gtk.MenuItem(label=label)
+        item.connect("activate", self.open_notification, entry)
+        menu.append(item)
+
+    def open_notification(self, _item: Gtk.MenuItem, entry: dict[str, Any]) -> None:
+        notification_id = entry["id"]
+        match = re.search(r"https?://\S+", str(entry.get("urls", "")))
+        appname = str(entry.get("appname") or "").casefold()
+
+        if match:
+            subprocess.Popen(
+                ["xdg-open", match.group(0)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        elif appname not in QTERMINAL_APP_NAMES or not activate_qterminal():
+            popped = run_dunstctl("history-pop", str(notification_id))
+            if popped.returncode == 0:
+                run_dunstctl("action")
+
+        run_dunstctl("history-rm", str(notification_id))
+        self.refresh()
+
+    def clear_history(self, _item: Gtk.MenuItem) -> None:
+        run_dunstctl("history-clear")
+        self.refresh()
+
+    def toggle_dnd(self, _item: Gtk.MenuItem) -> None:
+        run_dunstctl("set-paused", "toggle")
+        self.refresh()
+
+    def quit(self, _item: Gtk.MenuItem) -> None:
+        Gtk.main_quit()
+
+
+def main() -> int:
+    DunstTrayHistory()
+    Gtk.main()
+    return 0
+
+
+raise SystemExit(main())
+PYTHON
+)
+
+cmd_tray() {
+  exec "$TRAY_PYTHON" -c "$DUNST_TRAY_PY" "$DUNST_TRAY_ARGV_MARKER"
+}
+
+require_dunst_tray_runtime() {
+  has_cmd dunstctl || die "dunstctl não foi encontrado. Instale e inicie o Dunst primeiro."
+  [[ -x "$TRAY_PYTHON" ]] || die "$TRAY_PYTHON não foi encontrado."
+  "$TRAY_PYTHON" -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk" \
+    || die "GTK Python indisponível. Instale python3-gi e gir1.2-gtk-3.0."
+}
+
+gen_popup_clicks() {
+  cat <<'EOF'
+[global]
+# Invoke a notification action before it is dismissed by a left click.
+mouse_left_click = do_action, close_current
+EOF
+}
+
+popup_clicks_match() {
+  [[ -f "$POPUP_CLICKS_CONFIG" ]] && gen_popup_clicks | cmp -s - "$POPUP_CLICKS_CONFIG"
+}
+
+dunst_binary_matches() {
+  [[ -f "$INSTALLED_DUNST_BIN" ]] && cmp -s "$SELF" "$INSTALLED_DUNST_BIN"
+}
+
+dunst_tray_running() {
+  pgrep -f "$DUNST_TRAY_PROCESS_PATTERN" >/dev/null 2>&1
+}
+
+ensure_dunst_install() {
+  local popup_changed=0
+
+  if dunst_binary_matches; then
+    already "binário $INSTALLED_DUNST_BIN"
+  else
+    install -D -m 0755 "$SELF" "$INSTALLED_DUNST_BIN"
+    DUNST_BIN_CHANGED=1
+    applied "binário $INSTALLED_DUNST_BIN"
+  fi
+
+  if popup_clicks_match; then
+    already "cliques do popup ($POPUP_CLICKS_CONFIG)"
+  else
+    install -d -m 0755 -- "$(dirname -- "$POPUP_CLICKS_CONFIG")"
+    gen_popup_clicks >"$POPUP_CLICKS_CONFIG"
+    chmod 0644 "$POPUP_CLICKS_CONFIG"
+    popup_changed=1
+    applied "cliques do popup ($POPUP_CLICKS_CONFIG)"
+  fi
+
+  if [[ "$popup_changed" -eq 1 && "$SKIP_RUNTIME" != 1 ]] && has_cmd dunstctl; then
+    dunstctl reload /etc/xdg/dunst/dunstrc "$POPUP_CLICKS_CONFIG" >/dev/null 2>&1 || true
+    applied "dunst recarregado com os cliques do popup"
+  fi
+}
+
+remove_dunst_install() {
+  if [[ -e "$POPUP_CLICKS_CONFIG" ]]; then
+    rm -f -- "$POPUP_CLICKS_CONFIG"
+    removed "cliques do popup ($POPUP_CLICKS_CONFIG)"
+    if [[ "$SKIP_RUNTIME" != 1 ]] && has_cmd dunstctl; then
+      dunstctl reload /etc/xdg/dunst/dunstrc >/dev/null 2>&1 || true
+    fi
+  else
+    already_off "cliques do popup"
+  fi
+
+  if [[ -e "$INSTALLED_DUNST_BIN" ]]; then
+    rm -f -- "$INSTALLED_DUNST_BIN"
+    removed "binário $INSTALLED_DUNST_BIN"
+  else
+    already_off "binário $INSTALLED_DUNST_BIN"
+  fi
+}
+
+ensure_user_session_context() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    die "execute este comando como usuário normal, sem sudo"
+  fi
+
+  if [[ -z "${XDG_CURRENT_DESKTOP:-}" ]]; then
+    warn "XDG_CURRENT_DESKTOP vazio, continuo mesmo assim"
+  elif [[ "${XDG_CURRENT_DESKTOP}" != *LXQt* ]]; then
+    warn "desktop atual não parece LXQt (${XDG_CURRENT_DESKTOP}), continuo mesmo assim"
+  fi
+}
+
+install_dunst_if_missing() {
+  if has_cmd dunst; then
+    already "dunst instalado"
+    return 0
+  fi
+
+  has_cmd "$APT_GET_BIN" || die "$APT_GET_BIN não está disponível para instalar dunst"
+  ensure_apt_updated_once
+  root_cmd env DEBIAN_FRONTEND=noninteractive "$APT_GET_BIN" install -y --no-install-recommends dunst
+  has_cmd dunst || die "dunst não ficou disponível após instalação"
+  applied "dunst instalado"
+}
+
+# Name of the daemon owning org.freedesktop.Notifications (empty if unavailable).
+current_server() {
+  has_cmd gdbus || return 0
+  gdbus call --session \
+    --dest org.freedesktop.Notifications \
+    --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.GetServerInformation 2>/dev/null \
+    | sed -n "s/^('\([^']*\)'.*/\1/p" || true
+}
+
+ensure_autostart_dir() {
+  mkdir -p -- "$USER_AUTOSTART_DIR"
+}
+
+desktop_key_is() {
+  grep -qx "$2=$3" "$1" 2>/dev/null
+}
+
+set_desktop_key() {
+  local file_path="$1" key="$2" value="$3"
+  if desktop_key_is "$file_path" "$key" "$value"; then
+    return 1
+  fi
+  if grep -q "^${key}=" "$file_path"; then
+    sed -i "s|^${key}=.*|${key}=${value}|" "$file_path"
+  else
+    printf '%s=%s\n' "$key" "$value" >>"$file_path"
+  fi
+}
+
+ensure_user_lxqt_autostart() {
+  ensure_autostart_dir
+  if [[ -f "$USER_LXQT_AUTOSTART" ]]; then
+    return 1
+  fi
+  if [[ -f "$SYSTEM_LXQT_AUTOSTART" ]]; then
+    cp -- "$SYSTEM_LXQT_AUTOSTART" "$USER_LXQT_AUTOSTART"
+  else
+    cat >"$USER_LXQT_AUTOSTART" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Notification Daemon
+Exec=lxqt-notificationd
+OnlyShowIn=LXQt;
+EOF
+  fi
+}
+
+set_lxqt_autostart() {
+  local enabled="$1" hidden changed=0
+  [[ "$enabled" == true ]] && hidden=false || hidden=true
+  ensure_user_lxqt_autostart && changed=1
+  set_desktop_key "$USER_LXQT_AUTOSTART" "Hidden" "$hidden" && changed=1
+  set_desktop_key "$USER_LXQT_AUTOSTART" "X-GNOME-Autostart-enabled" "$enabled" && changed=1
+  if [[ "$changed" -eq 1 ]]; then
+    applied "autostart do lxqt-notificationd (habilitado=$enabled)"
+  else
+    already "autostart do lxqt-notificationd (habilitado=$enabled)"
+  fi
+}
+
+gen_dunst_autostart() {
+  cat <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Dunst Notification Daemon
+Exec=dunst
+OnlyShowIn=LXQt;
+X-GNOME-Autostart-enabled=true
+Hidden=false
+EOF
+}
+
+dunst_autostart_matches() {
+  [[ -f "$USER_DUNST_AUTOSTART" ]] && gen_dunst_autostart | cmp -s - "$USER_DUNST_AUTOSTART"
+}
+
+start_dunst_now() {
+  pkill -x lxqt-notificationd || true
+  pkill -x dunst || true
+
+  if has_cmd setsid; then
+    setsid -f dunst </dev/null >/dev/null 2>&1
+  else
+    nohup dunst </dev/null >/dev/null 2>&1 &
+  fi
+  sleep 1
+
+  if pgrep -x dunst >/dev/null 2>&1; then
+    applied "dunst ativo na sessão atual"
+  else
+    warn "não consegui confirmar dunst em execução"
+  fi
+}
+
+start_lxqt_now() {
+  pkill -x dunst || true
+  pkill -x lxqt-notificationd || true
+
+  if has_cmd setsid; then
+    setsid -f lxqt-notificationd </dev/null >/dev/null 2>&1
+  else
+    nohup lxqt-notificationd </dev/null >/dev/null 2>&1 &
+  fi
+  sleep 1
+
+  if pgrep -x lxqt-notificationd >/dev/null 2>&1; then
+    applied "lxqt-notificationd ativo na sessão atual"
+  else
+    warn "não consegui confirmar lxqt-notificationd em execução"
+  fi
+}
+
+cmd_to_dunst() {
+  ensure_user_session_context
+  install_dunst_if_missing
+  set_lxqt_autostart false
+
+  if dunst_autostart_matches; then
+    already "autostart do dunst"
+  else
+    ensure_autostart_dir
+    gen_dunst_autostart >"$USER_DUNST_AUTOSTART"
+    applied "autostart do dunst"
+  fi
+
+  if [[ "$(current_server)" == dunst ]]; then
+    already "dunst já é o daemon ativo"
+  else
+    start_dunst_now
+  fi
+}
+
+cmd_to_lxqt() {
+  ensure_user_session_context
+  if [[ -e "$USER_DUNST_AUTOSTART" ]]; then
+    rm -f -- "$USER_DUNST_AUTOSTART"
+    removed "autostart do dunst"
+  else
+    already_off "autostart do dunst"
+  fi
+  set_lxqt_autostart true
+
+  case "$(current_server)" in
+    *lxqt*) already "lxqt-notificationd já é o daemon ativo" ;;
+    *) start_lxqt_now ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Bloco unificado no startup do IceWM
 # ---------------------------------------------------------------------------
 
 gen_startup_block() {
@@ -705,10 +1301,12 @@ sync_icewm_tray_gtk_theme() {
     *prefer-light*) _theme='Breeze'; _dark=0 ;;
     *) grep -qiE '^gtk-application-prefer-dark-theme[[:space:]]*=[[:space:]]*(1|true)\$|^gtk-theme-name[[:space:]]*=[[:space:]]*.*dark' '$TARGET_HOME/.config/gtk-3.0/settings.ini' 2>/dev/null && { _theme='Breeze-Dark'; _dark=1; } || true ;;
   esac
-  mkdir -p '$TRAY_GTK_DIR/gtk-3.0'
+  mkdir -p '$TRAY_GTK_DIR/gtk-3.0' '$DISCOVER_GTK_DIR/gtk-3.0'
   printf '# Managed by tray-indicators.sh for crisp icons and automatic dark/light menus on IceWM.\n[Settings]\ngtk-theme-name = %s\ngtk-application-prefer-dark-theme = %s\ngtk-icon-theme-name = $TRAY_ICON_THEME_NAME\ngtk-font-name = Ubuntu 11\ngtk-cursor-theme-name = breeze_cursors\ngtk-cursor-theme-size = 16\n' "\$_theme" "\$_dark" >'$TRAY_GTK_SETTINGS'
   ln -sfn '$TARGET_HOME/.config/xfce4' '$TRAY_GTK_XFCE_LINK'
   ln -sfn '$TARGET_HOME/.config/nm-tray' '$TRAY_GTK_NMTRAY_LINK'
+  printf '# Managed by tray-indicators.sh so DiscoverNotifier resolves update-* icons under IceWM.\n[Settings]\ngtk-theme-name = %s\ngtk-application-prefer-dark-theme = %s\ngtk-icon-theme-name = oxygen\ngtk-font-name = Ubuntu 11\ngtk-cursor-theme-name = breeze_cursors\ngtk-cursor-theme-size = 16\n' "\$_theme" "\$_dark" >'$DISCOVER_GTK_SETTINGS'
+  ln -sfn '$TARGET_HOME/.config/discoverrc' '$DISCOVER_RC_LINK'
 }
 start_icewm_tray_indicator() {
   _bin="\$1"
@@ -744,6 +1342,23 @@ start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)' '$TRAY_GTK_DIR' 'gtk3'
 start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)' '' ''
 start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)' '$TRAY_GTK_DIR' ''
 start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)' '$TRAY_GTK_DIR' ''
+if [ -x '$DISCOVER_BIN' ] && ! pgrep -f '/DiscoverNotifier( |\$)' >/dev/null 2>&1; then
+  if command -v setsid >/dev/null 2>&1; then
+    QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME='$DISCOVER_GTK_DIR' setsid -f '$DISCOVER_BIN' --check-delay 20 </dev/null >/dev/null 2>&1
+  else
+    QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME='$DISCOVER_GTK_DIR' nohup '$DISCOVER_BIN' --check-delay 20 </dev/null >/dev/null 2>&1 &
+  fi
+fi
+if command -v dunstctl >/dev/null 2>&1 && [ -r '$POPUP_CLICKS_CONFIG' ]; then
+  dunstctl reload /etc/xdg/dunst/dunstrc '$POPUP_CLICKS_CONFIG' >/dev/null 2>&1 || true
+fi
+if [ -x '$INSTALLED_DUNST_BIN' ] && ! pgrep -f '$DUNST_TRAY_PROCESS_PATTERN' >/dev/null 2>&1; then
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f '$INSTALLED_DUNST_BIN' tray </dev/null >/dev/null 2>&1
+  else
+    nohup '$INSTALLED_DUNST_BIN' tray </dev/null >/dev/null 2>&1 &
+  fi
+fi
 $END_MARKER
 EOF
 }
@@ -766,21 +1381,38 @@ startup_block_present() {
 }
 
 legacy_block_present() {
-  [[ -f "$STARTUP_FILE" ]] && grep -qE '^# Start tray applets in IceWM native tray\.$|^start_tray_applet (nm-tray|pnmixer)$' "$STARTUP_FILE"
+  [[ -f "$STARTUP_FILE" ]] && grep -qE \
+    '^# Start tray applets in IceWM native tray\.$|^start_tray_applet (nm-tray|pnmixer)$|^# Discover'\''s packaged autostart is limited to KDE sessions\. Start its update$|^# BEGIN dunst tray history$' \
+    "$STARTUP_FILE"
 }
 
-# Removes both the managed block and the legacy unmarked nm-tray/pnmixer block,
-# leaving unrelated startup entries intact.
+# Removes the managed block plus legacy standalone tray, Discover, and Dunst blocks,
+# leaving unrelated startup entries (such as picom or touchpad gestures) intact.
 strip_blocks() {
-  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+  awk \
+    -v begin="$BEGIN_MARKER" \
+    -v end="$END_MARKER" \
+    -v discover_marker="$LEGACY_DISCOVER_MARKER" \
+    -v dunst_begin="$LEGACY_DUNST_BEGIN" \
+    -v dunst_end="$LEGACY_DUNST_END" '
     $0 == begin { in_managed = 1; next }
     in_managed {
       if ($0 == end) in_managed = 0
       next
     }
-    $0 == "# Start tray applets in IceWM native tray." { in_legacy = 1; next }
-    in_legacy {
-      if ($0 == "start_tray_applet pnmixer") in_legacy = 0
+    $0 == "# Start tray applets in IceWM native tray." { in_legacy_tray = 1; next }
+    in_legacy_tray {
+      if ($0 == "start_tray_applet pnmixer") in_legacy_tray = 0
+      next
+    }
+    $0 == discover_marker { in_legacy_discover = 1; next }
+    in_legacy_discover {
+      if ($0 == "fi") in_legacy_discover = 0
+      next
+    }
+    $0 == dunst_begin { in_legacy_dunst = 1; next }
+    in_legacy_dunst {
+      if ($0 == dunst_end) in_legacy_dunst = 0
       next
     }
     { lines[++n] = $0 }
@@ -861,6 +1493,21 @@ remove_legacy_custom_bin() {
   if [[ -f "$LEGACY_TRAY_BIN" ]] && grep -q 'BRIGHTNESS_ARGV_MARKER' "$LEGACY_TRAY_BIN"; then
     rm -f -- "$LEGACY_TRAY_BIN"
     removed "binário legado $LEGACY_TRAY_BIN"
+  fi
+}
+
+remove_legacy_dunst_install() {
+  local found=0
+  if [[ "$SKIP_RUNTIME" != 1 ]] && pgrep -f "$LEGACY_DUNST_TRAY_PATTERN" >/dev/null 2>&1; then
+    pkill -f "$LEGACY_DUNST_TRAY_PATTERN" || true
+    found=1
+  fi
+  if [[ -e "$LEGACY_DUNST_TRAY_BIN" || -e "$LEGACY_DUNST_NOTIFIER_BIN" ]]; then
+    rm -f -- "$LEGACY_DUNST_TRAY_BIN" "$LEGACY_DUNST_NOTIFIER_BIN"
+    found=1
+  fi
+  if [[ "$found" -eq 1 ]]; then
+    applied "instalação antiga (dunst-tray-history, notify-qterminal) removida"
   fi
 }
 
@@ -1008,6 +1655,18 @@ applet_has_tray_env() {
   return 0
 }
 
+discover_running() {
+  applet_running "$DISCOVER_PROCESS_PATTERN"
+}
+
+discover_has_theme_env() {
+  local pid
+  pid="$(pgrep -f "$DISCOVER_PROCESS_PATTERN" | head -n 1 || true)"
+  [[ -n "$pid" && -r "/proc/$pid/environ" ]] || return 1
+  tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "QT_QPA_PLATFORMTHEME=gtk3" &&
+    tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "XDG_CONFIG_HOME=$DISCOVER_GTK_DIR"
+}
+
 stop_single_applet() {
   local bin="$1" pat="$2"
   if [[ "$bin" == "xfce4-power-manager" ]] && has_cmd xfce4-power-manager; then
@@ -1089,12 +1748,105 @@ stop_applets() {
   done
 }
 
+launch_discover() {
+  if has_cmd setsid; then
+    QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME="$DISCOVER_GTK_DIR" setsid -f "$DISCOVER_BIN" --check-delay 20 </dev/null >/dev/null 2>&1
+  else
+    QT_QPA_PLATFORMTHEME=gtk3 XDG_CONFIG_HOME="$DISCOVER_GTK_DIR" nohup "$DISCOVER_BIN" --check-delay 20 </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+start_discover() {
+  if [[ "$SKIP_RUNTIME" == 1 || -z "${DISPLAY:-}" ]]; then
+    return 0
+  fi
+  [[ -x "$DISCOVER_BIN" ]] || die "executável do Discover não encontrado em $DISCOVER_BIN"
+
+  if discover_running; then
+    if [[ "$DISCOVER_GTK_CHANGED" -eq 1 ]] || ! discover_has_theme_env; then
+      pkill -f "$DISCOVER_PROCESS_PATTERN" || true
+      wait_for_applet_exit "$DISCOVER_PROCESS_PATTERN" || true
+      launch_discover
+      wait_for_applet "$DISCOVER_PROCESS_PATTERN" || die "DiscoverNotifier não permaneceu em execução após reiniciar"
+      applied "DiscoverNotifier reiniciado com tema da tray"
+    else
+      already "DiscoverNotifier em execução"
+    fi
+  else
+    launch_discover
+    wait_for_applet "$DISCOVER_PROCESS_PATTERN" || die "DiscoverNotifier não permaneceu em execução"
+    applied "DiscoverNotifier iniciado"
+  fi
+}
+
+stop_discover() {
+  if [[ "$SKIP_RUNTIME" == 1 ]]; then
+    return 0
+  fi
+
+  if discover_running; then
+    pkill -f "$DISCOVER_PROCESS_PATTERN" || true
+    wait_for_applet_exit "$DISCOVER_PROCESS_PATTERN" || true
+    removed "DiscoverNotifier encerrado"
+  else
+    already_off "DiscoverNotifier"
+  fi
+}
+
+launch_dunst_tray() {
+  if has_cmd setsid; then
+    setsid -f "$INSTALLED_DUNST_BIN" tray </dev/null >/dev/null 2>&1
+  else
+    nohup "$INSTALLED_DUNST_BIN" tray </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+start_dunst_tray() {
+  if [[ "$SKIP_RUNTIME" == 1 || -z "${DISPLAY:-}" ]]; then
+    return 0
+  fi
+
+  if dunst_tray_running && [[ "$DUNST_BIN_CHANGED" -eq 0 ]]; then
+    already "indicador de notificações do Dunst em execução"
+  elif dunst_tray_running; then
+    pkill -f "$DUNST_TRAY_PROCESS_PATTERN" || true
+    wait_for_applet_exit "$DUNST_TRAY_PROCESS_PATTERN" || true
+    launch_dunst_tray
+    wait_for_applet "$DUNST_TRAY_PROCESS_PATTERN" || warn "indicador do Dunst encerrou imediatamente ao reiniciar"
+    applied "indicador de notificações do Dunst reiniciado"
+  else
+    launch_dunst_tray
+    wait_for_applet "$DUNST_TRAY_PROCESS_PATTERN" || warn "indicador do Dunst encerrou imediatamente ao iniciar"
+    applied "indicador de notificações do Dunst iniciado"
+  fi
+}
+
+stop_dunst_tray() {
+  if [[ "$SKIP_RUNTIME" == 1 ]]; then
+    return 0
+  fi
+
+  if dunst_tray_running; then
+    pkill -f "$DUNST_TRAY_PROCESS_PATTERN" || true
+    wait_for_applet_exit "$DUNST_TRAY_PROCESS_PATTERN" || true
+    removed "indicador de notificações do Dunst encerrado"
+  else
+    already_off "indicador de notificações do Dunst"
+  fi
+
+  if pgrep -f "$LEGACY_DUNST_TRAY_PATTERN" >/dev/null 2>&1; then
+    pkill -f "$LEGACY_DUNST_TRAY_PATTERN" || true
+    wait_for_applet_exit "$LEGACY_DUNST_TRAY_PATTERN" || true
+    removed "indicador legado dunst-tray-history encerrado"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Subcomandos
 # ---------------------------------------------------------------------------
 
 cmd_status() {
-  local spec bin pkg pat use_tray_gtk use_qt_gtk3
+  local spec bin pkg pat use_tray_gtk use_qt_gtk3 server
 
   for spec in "${INDICATORS[@]}"; do
     IFS=';' read -r bin pkg pat use_tray_gtk use_qt_gtk3 <<<"$spec"
@@ -1104,6 +1856,51 @@ cmd_status() {
       report missing "binário $bin" "ausente no PATH (pacote $pkg)"
     fi
   done
+
+  if [[ -x "$DISCOVER_BIN" ]]; then
+    report ok "executável $DISCOVER_BIN (pacote $DISCOVER_PKG)"
+  else
+    report missing "executável $DISCOVER_BIN" "ausente ou não executável (pacote $DISCOVER_PKG)"
+  fi
+
+  if has_cmd dunstctl; then
+    report ok "binário dunstctl (pacote $DUNST_PKG)"
+  else
+    report missing "binário dunstctl" "ausente no PATH (pacote $DUNST_PKG)"
+  fi
+
+  if [[ "$SKIP_RUNTIME" != 1 ]]; then
+    server="$(current_server)"
+    if [[ "$server" == dunst ]]; then
+      report ok "daemon de notificações: dunst"
+    else
+      report missing "daemon de notificações" "atual='${server:-indisponível}' (esperado dunst; use to-dunst)"
+    fi
+
+    if dunst_autostart_matches; then
+      report ok "autostart do dunst ($USER_DUNST_AUTOSTART)"
+    else
+      report missing "autostart do dunst" "$USER_DUNST_AUTOSTART ausente ou diferente"
+    fi
+
+    if desktop_key_is "$USER_LXQT_AUTOSTART" Hidden true; then
+      report ok "autostart do lxqt-notificationd desativado"
+    else
+      report missing "autostart do lxqt-notificationd" "ainda ativo em $USER_LXQT_AUTOSTART"
+    fi
+  fi
+
+  if dunst_binary_matches; then
+    report ok "binário $INSTALLED_DUNST_BIN"
+  else
+    report missing "binário $INSTALLED_DUNST_BIN" "ausente ou diferente deste script"
+  fi
+
+  if popup_clicks_match; then
+    report ok "cliques do popup ($POPUP_CLICKS_CONFIG)"
+  else
+    report missing "cliques do popup" "$POPUP_CLICKS_CONFIG ausente ou diferente"
+  fi
 
   if xfpm_config_matches; then
     report ok "configuração do xfce4-power-manager"
@@ -1123,6 +1920,12 @@ cmd_status() {
     report missing "tema GTK da tray" "ausente ou divergente em $TRAY_GTK_SETTINGS"
   fi
 
+  if discover_gtk_config_matches; then
+    report ok "tema GTK do Discover ($DISCOVER_GTK_SETTINGS)"
+  else
+    report missing "tema GTK do Discover" "ausente ou divergente em $DISCOVER_GTK_SETTINGS"
+  fi
+
   if prefs_block_matches; then
     report ok "preferências do IceWM sem bateria nativa ($PREFS_FILE)"
   else
@@ -1130,9 +1933,9 @@ cmd_status() {
   fi
 
   if startup_block_matches; then
-    report ok "bloco no startup do IceWM ($STARTUP_FILE)"
+    report ok "bloco unificado no startup do IceWM ($STARTUP_FILE)"
   else
-    report missing "bloco no startup do IceWM" "ausente ou divergente em $STARTUP_FILE"
+    report missing "bloco unificado no startup do IceWM" "ausente ou divergente em $STARTUP_FILE"
   fi
 
   if [[ -x "$STARTUP_FILE" ]]; then
@@ -1142,9 +1945,9 @@ cmd_status() {
   fi
 
   if legacy_block_present; then
-    report missing "bloco legado start_tray_applet" "ainda presente em $STARTUP_FILE"
+    report missing "blocos legados no startup" "ainda presentes em $STARTUP_FILE"
   else
-    report ok "bloco legado start_tray_applet ausente"
+    report ok "blocos legados ausentes no startup"
   fi
 
   if [[ "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]]; then
@@ -1160,6 +1963,22 @@ cmd_status() {
         report missing "$bin em execução" "processo não encontrado"
       fi
     done
+
+    if discover_running; then
+      if discover_has_theme_env; then
+        report ok "DiscoverNotifier em execução"
+      else
+        report missing "DiscoverNotifier em execução" "rodando sem QT_QPA_PLATFORMTHEME=gtk3 e XDG_CONFIG_HOME=$DISCOVER_GTK_DIR"
+      fi
+    else
+      report missing "DiscoverNotifier em execução" "processo não encontrado"
+    fi
+
+    if dunst_tray_running; then
+      report ok "indicador de notificações do Dunst em execução"
+    else
+      report missing "indicador de notificações do Dunst em execução" "processo não encontrado"
+    fi
   fi
 
   return "$STATUS_FAIL"
@@ -1167,20 +1986,30 @@ cmd_status() {
 
 cmd_enable() {
   ensure_packages
+  [[ "$SKIP_RUNTIME" == 1 ]] || require_dunst_tray_runtime
   apply_xfpm_config
   ensure_tray_icon_theme
   ensure_tray_gtk_config
+  ensure_discover_gtk_config
+  ensure_dunst_install
   ensure_prefs
   ensure_startup
   remove_legacy_custom_bin
+  remove_legacy_dunst_install
   reload_icewm_if_needed
   start_applets
+  start_discover
+  start_dunst_tray
 }
 
 cmd_disable() {
+  stop_dunst_tray
+  stop_discover
   stop_applets
   remove_startup_block
   remove_prefs_block
+  remove_dunst_install
+  remove_discover_gtk_config
   remove_tray_gtk_config
   remove_tray_icon_theme
   revert_xfpm_config
@@ -1195,6 +2024,10 @@ main() {
     status) cmd_status ;;
     enable) cmd_enable ;;
     disable) cmd_disable ;;
+    to-dunst) cmd_to_dunst ;;
+    to-lxqt) cmd_to_lxqt ;;
+    tray|dunst-tray) cmd_tray ;;
+    notify) cmd_notify "$@" ;;
     help|--help|-h) usage ;;
     *)
       usage >&2
