@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# Manages ready-made APT system tray indicators for IceWM:
+#   - nm-tray (network)
+#   - pnmixer (volume)
+#   - blueman-applet (Bluetooth, package blueman)
+#   - xfce4-power-manager (battery, brightness, presentation mode)
+#
+# Subcommands:
+#   status   read-only health check ([ok] or [missing] per component)
+#   enable   install missing APT packages, configure xfce4-power-manager,
+#            update IceWM startup block, and launch applets on DISPLAY
+#   disable  stop managed applets, remove startup block, revert managed
+#            xfce4-power-manager config (keeps APT packages installed)
+#   help     show this usage text
+#
+# Test overrides:
+#   TARGET_HOME, ICEWM_STARTUP, XFPM_CONF, STATE_DIR,
+#   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+set -euo pipefail
+
+readonly SCRIPT_NAME="$(basename "$0")"
+readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
+readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
+readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml}"
+readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
+readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
+readonly XFPM_BACKUP="$STATE_DIR/xfce4-power-manager.xml.orig"
+readonly LEGACY_TRAY_BIN="$TARGET_HOME/.local/bin/tray-indicators"
+readonly SKIP_RUNTIME="${TRAY_INDICATORS_SKIP_RUNTIME:-0}"
+readonly APT_GET_BIN="${APT_GET_BIN:-apt-get}"
+readonly XFCONF_QUERY_BIN="${XFCONF_QUERY_BIN:-xfconf-query}"
+readonly PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+readonly BEGIN_MARKER="# BEGIN icewm tray indicators"
+readonly END_MARKER="# END icewm tray indicators"
+readonly XFPM_CHANNEL="xfce4-power-manager"
+
+# Format: binary|apt_package|pgrep_regex
+readonly -a INDICATORS=(
+  'nm-tray|nm-tray|(^|/)nm-tray( |$)'
+  'pnmixer|pnmixer|(^|/)pnmixer( |$)'
+  'blueman-applet|blueman|(^|/)blueman-applet( |$)'
+  'xfce4-power-manager|xfce4-power-manager|(^|/)xfce4-power-manager( |$)'
+)
+
+# Respect /etc/systemd/logind.conf.d/keep-lid.conf (HandleLidSwitch=ignore, IdleAction=ignore).
+# Format: property|xfconf_type|value
+readonly -a XFPM_PROPS=(
+  '/xfce4-power-manager/show-tray-icon|bool|true'
+  '/xfce4-power-manager/logind-handle-lid-switch|bool|true'
+  '/xfce4-power-manager/inactivity-on-ac|uint|0'
+  '/xfce4-power-manager/inactivity-on-battery|uint|0'
+  '/xfce4-power-manager/dpms-enabled|bool|false'
+  '/xfce4-power-manager/handle-brightness-keys|bool|true'
+  '/xfce4-power-manager/brightness-slider-min-level|int|5'
+)
+
+APT_UPDATED=0
+STATUS_FAIL=0
+temp_file=""
+
+cleanup() {
+  [[ -z "$temp_file" ]] || rm -f -- "$temp_file"
+}
+trap cleanup EXIT
+
+already() { printf 'ja ok: %s\n' "$*"; }
+applied() { printf 'aplicado: %s\n' "$*"; }
+removed() { printf 'removido: %s\n' "$*"; }
+already_off() { printf 'ja desabilitado: %s\n' "$*"; }
+warn() { printf 'aviso: %s\n' "$*" >&2; }
+die() {
+  printf 'erro: %s\n' "$*" >&2
+  exit 1
+}
+
+report() {
+  if [[ "$1" == ok ]]; then
+    printf '[ok] %s\n' "$2"
+  else
+    printf '[missing] %s: %s\n' "$2" "$3"
+    STATUS_FAIL=1
+  fi
+}
+
+usage() {
+  cat <<EOF
+Uso: $SCRIPT_NAME status|enable|disable|help
+
+  status   verifica pacotes/binários, configuração do xfce4-power-manager, bloco
+           no startup do IceWM e processos em execução (somente leitura)
+  enable   instala pacotes APT ausentes (sem Snap), configura o
+           xfce4-power-manager respeitando keep-lid.conf, atualiza o bloco no
+           startup do IceWM e inicia os indicadores no DISPLAY atual
+  disable  para os indicadores gerenciados, remove o bloco do startup e reverte
+           a configuração do xfce4-power-manager (mantém os pacotes APT)
+  help     mostra esta ajuda
+
+Variáveis de ambiente para testes:
+  TARGET_HOME, ICEWM_STARTUP, XFPM_CONF, STATE_DIR,
+  TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
+EOF
+}
+
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+root_cmd() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+    return
+  fi
+
+  has_cmd sudo || die "este passo precisa de root e sudo não está disponível"
+  if [[ ! -t 0 ]] && ! sudo -n true >/dev/null 2>&1; then
+    die "sudo requer senha interativa; execute '$SCRIPT_NAME enable' em um terminal visível"
+  fi
+  sudo "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Pacotes APT
+# ---------------------------------------------------------------------------
+
+ensure_apt_updated_once() {
+  [[ "$APT_UPDATED" -eq 0 ]] || return 0
+  root_cmd "$APT_GET_BIN" update
+  APT_UPDATED=1
+}
+
+ensure_packages() {
+  local spec bin pkg pat
+  local -a missing_pkgs=() missing_bins=()
+
+  for spec in "${INDICATORS[@]}"; do
+    IFS='|' read -r bin pkg pat <<<"$spec"
+    if has_cmd "$bin"; then
+      already "pacote $pkg ($bin)"
+    else
+      missing_pkgs+=("$pkg")
+      missing_bins+=("$bin")
+    fi
+  done
+
+  [[ "${#missing_pkgs[@]}" -gt 0 ]] || return 0
+
+  has_cmd "$APT_GET_BIN" || die "$APT_GET_BIN não encontrado para instalar: ${missing_pkgs[*]}"
+  ensure_apt_updated_once
+  root_cmd env DEBIAN_FRONTEND=noninteractive "$APT_GET_BIN" install -y --no-install-recommends "${missing_pkgs[@]}"
+
+  local i
+  for i in "${!missing_pkgs[@]}"; do
+    bin="${missing_bins[$i]}"
+    pkg="${missing_pkgs[$i]}"
+    has_cmd "$bin" || die "instalação de $pkg não disponibilizou $bin"
+    applied "pacote $pkg instalado ($bin)"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Configuração do xfce4-power-manager (xfconf-query ao vivo ou XML em disco)
+# ---------------------------------------------------------------------------
+
+xfpm_use_xfconf() {
+  [[ "$SKIP_RUNTIME" != 1 ]] || return 1
+  [[ "$TARGET_HOME" == "$HOME" ]] || return 1
+  has_cmd "$XFCONF_QUERY_BIN" || return 1
+  "$XFCONF_QUERY_BIN" -l >/dev/null 2>&1
+}
+
+xfpm_xml_check() {
+  "$PYTHON_BIN" - "$XFPM_CONF" "${XFPM_PROPS[@]}" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+conf_path = Path(sys.argv[1])
+specs = [arg.split("|", 2) for arg in sys.argv[2:]]
+
+if not conf_path.is_file():
+    sys.exit(1)
+
+try:
+    tree = ET.parse(conf_path)
+    root = tree.getroot()
+except ET.ParseError:
+    sys.exit(1)
+
+if root.tag != "channel" or root.attrib.get("name") != "xfce4-power-manager":
+    sys.exit(1)
+
+def get_prop(path):
+    parts = [p for p in path.split("/") if p]
+    node = root
+    for part in parts:
+        found = None
+        for child in node:
+            if child.tag == "property" and child.attrib.get("name") == part:
+                found = child
+                break
+        if found is None:
+            return None
+        node = found
+    return node.attrib.get("type"), node.attrib.get("value")
+
+for prop, ptype, pval in specs:
+    actual = get_prop(prop)
+    if actual != (ptype, pval):
+        sys.exit(1)
+sys.exit(0)
+PY
+}
+
+xfpm_xml_write() {
+  local parent_dir
+  parent_dir="$(dirname -- "$XFPM_CONF")"
+  mkdir -p -- "$parent_dir"
+  temp_file="$(mktemp "${XFPM_CONF}.tmp.XXXXXX")"
+
+  "$PYTHON_BIN" - "$XFPM_CONF" "$temp_file" "${XFPM_PROPS[@]}" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+conf_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+specs = [arg.split("|", 2) for arg in sys.argv[3:]]
+
+root = None
+if conf_path.is_file():
+    try:
+        parsed = ET.parse(conf_path).getroot()
+        if parsed.tag == "channel" and parsed.attrib.get("name") == "xfce4-power-manager":
+            root = parsed
+    except ET.ParseError:
+        root = None
+
+if root is None:
+    root = ET.Element("channel", {"name": "xfce4-power-manager", "version": "1.0"})
+
+for prop, ptype, pval in specs:
+    parts = [p for p in prop.split("/") if p]
+    node = root
+    for idx, part in enumerate(parts):
+        found = None
+        for child in node:
+            if child.tag == "property" and child.attrib.get("name") == part:
+                found = child
+                break
+        if found is None:
+            if idx == len(parts) - 1:
+                found = ET.SubElement(node, "property", {"name": part, "type": ptype, "value": pval})
+            else:
+                found = ET.SubElement(node, "property", {"name": part, "type": "empty"})
+        elif idx == len(parts) - 1:
+            found.attrib["type"] = ptype
+            found.attrib["value"] = pval
+        node = found
+
+ET.indent(root, space="  ")
+xml_text = '<?xml version="1.1" encoding="UTF-8"?>\n\n' + ET.tostring(root, encoding="unicode") + "\n"
+out_path.write_text(xml_text, encoding="utf-8")
+PY
+
+  chmod 0644 "$temp_file"
+  mv -f -- "$temp_file" "$XFPM_CONF"
+  temp_file=""
+}
+
+xfpm_xfconf_get() {
+  local prop="$1"
+  "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" 2>/dev/null || true
+}
+
+xfpm_xfconf_matches() {
+  local spec prop ptype pval actual
+  for spec in "${XFPM_PROPS[@]}"; do
+    IFS='|' read -r prop ptype pval <<<"$spec"
+    if ! "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" >/dev/null 2>&1; then
+      return 1
+    fi
+    actual="$(xfpm_xfconf_get "$prop")"
+    [[ "$actual" == "$pval" ]] || return 1
+  done
+  return 0
+}
+
+xfpm_config_matches() {
+  if xfpm_use_xfconf; then
+    xfpm_xfconf_matches
+  else
+    xfpm_xml_check
+  fi
+}
+
+snapshot_xfpm_state() {
+  [[ ! -f "$STATE_FILE" ]] || return 0
+  mkdir -p -- "$STATE_DIR"
+  if [[ -f "$XFPM_CONF" ]]; then
+    cp -p -- "$XFPM_CONF" "$XFPM_BACKUP"
+    printf 'xfpm_conf_existed=1\n' >"$STATE_FILE"
+  else
+    printf 'xfpm_conf_existed=0\n' >"$STATE_FILE"
+  fi
+}
+
+apply_xfpm_config() {
+  local changed=0 spec prop ptype pval actual
+
+  snapshot_xfpm_state
+
+  if xfpm_use_xfconf; then
+    for spec in "${XFPM_PROPS[@]}"; do
+      IFS='|' read -r prop ptype pval <<<"$spec"
+      if "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" >/dev/null 2>&1; then
+        actual="$(xfpm_xfconf_get "$prop")"
+        [[ "$actual" != "$pval" ]] || continue
+        if ! "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" -t "$ptype" -s "$pval" >/dev/null 2>&1; then
+          "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" -r >/dev/null 2>&1 || true
+          "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" -n -t "$ptype" -s "$pval" >/dev/null
+        fi
+      else
+        "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p "$prop" -n -t "$ptype" -s "$pval" >/dev/null
+      fi
+      changed=1
+    done
+    if [[ "$changed" -eq 1 ]]; then
+      applied "configuração do xfce4-power-manager via xfconf-query"
+    else
+      already "configuração do xfce4-power-manager via xfconf-query"
+    fi
+  else
+    if xfpm_xml_check; then
+      already "configuração do xfce4-power-manager ($XFPM_CONF)"
+    else
+      xfpm_xml_write
+      xfpm_xml_check || die "falha ao validar $XFPM_CONF após gravação"
+      applied "configuração do xfce4-power-manager ($XFPM_CONF)"
+    fi
+  fi
+}
+
+revert_xfpm_config() {
+  local existed=""
+  if [[ ! -f "$STATE_FILE" ]]; then
+    already_off "configuração do xfce4-power-manager"
+    return 0
+  fi
+
+  existed="$(sed -n 's/^xfpm_conf_existed=//p' "$STATE_FILE" | head -n 1)"
+
+  if [[ "$existed" == "1" && -f "$XFPM_BACKUP" ]]; then
+    mkdir -p -- "$(dirname -- "$XFPM_CONF")"
+    cp -p -- "$XFPM_BACKUP" "$XFPM_CONF"
+    rm -f -- "$XFPM_BACKUP" "$STATE_FILE"
+    if xfpm_use_xfconf; then
+      "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p /xfce4-power-manager/show-tray-icon -s false >/dev/null 2>&1 || true
+    fi
+    removed "configuração do xfce4-power-manager restaurada do backup"
+  else
+    if xfpm_use_xfconf; then
+      "$XFCONF_QUERY_BIN" -c "$XFPM_CHANNEL" -p /xfce4-power-manager/show-tray-icon -s false >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$XFPM_CONF" "$XFPM_BACKUP" "$STATE_FILE"
+    removed "configuração gerenciada do xfce4-power-manager ($XFPM_CONF)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Bloco gerenciado no startup do IceWM
+# ---------------------------------------------------------------------------
+
+gen_startup_block() {
+  cat <<EOF
+$BEGIN_MARKER
+start_icewm_tray_indicator() {
+  _bin="\$1"
+  _pat="\$2"
+  command -v "\$_bin" >/dev/null 2>&1 || return 0
+  pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
+  _attempt=1
+  while [ "\$_attempt" -le 4 ]; do
+    nohup "\$_bin" </dev/null >/dev/null 2>&1 &
+    sleep 2
+    pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
+    _attempt=\$((_attempt + 1))
+  done
+}
+start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)'
+start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)'
+start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)'
+start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)'
+$END_MARKER
+EOF
+}
+
+extract_managed_block() {
+  [[ -f "$STARTUP_FILE" ]] || return 0
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { inside = 1 }
+    inside { print }
+    inside && $0 == end { inside = 0 }
+  ' "$STARTUP_FILE"
+}
+
+startup_block_matches() {
+  [[ "$(extract_managed_block)" == "$(gen_startup_block)" ]]
+}
+
+startup_block_present() {
+  [[ -n "$(extract_managed_block)" ]]
+}
+
+legacy_block_present() {
+  [[ -f "$STARTUP_FILE" ]] && grep -qE '^# Start tray applets in IceWM native tray\.$|^start_tray_applet (nm-tray|pnmixer)$' "$STARTUP_FILE"
+}
+
+# Removes both the managed block and the legacy unmarked nm-tray/pnmixer block,
+# leaving unrelated startup entries intact.
+strip_blocks() {
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { in_managed = 1; next }
+    in_managed {
+      if ($0 == end) in_managed = 0
+      next
+    }
+    $0 == "# Start tray applets in IceWM native tray." { in_legacy = 1; next }
+    in_legacy {
+      if ($0 == "start_tray_applet pnmixer") in_legacy = 0
+      next
+    }
+    { lines[++n] = $0 }
+    END {
+      while (n > 0 && lines[n] == "") n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$STARTUP_FILE"
+}
+
+ensure_startup() {
+  local backup_file
+  [[ ! -L "$STARTUP_FILE" ]] || die "recusa alterar startup simbólico: $STARTUP_FILE"
+
+  if startup_block_matches && ! legacy_block_present && [[ -x "$STARTUP_FILE" ]]; then
+    already "bloco no startup do IceWM ($STARTUP_FILE)"
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "$STARTUP_FILE")"
+  if [[ ! -f "$STARTUP_FILE" ]]; then
+    printf '#!/bin/sh\n' >"$STARTUP_FILE"
+    chmod 0755 "$STARTUP_FILE"
+  fi
+
+  if startup_block_matches && ! legacy_block_present; then
+    chmod 0755 "$STARTUP_FILE"
+    applied "permissão executável em $STARTUP_FILE"
+    return 0
+  fi
+
+  backup_file="${STARTUP_FILE}.tray-indicators.orig"
+  [[ -e "$backup_file" ]] || cp -- "$STARTUP_FILE" "$backup_file"
+
+  temp_file="$(mktemp "$(dirname -- "$STARTUP_FILE")/.startup.XXXXXX")"
+  {
+    strip_blocks
+    printf '\n'
+    gen_startup_block
+  } >"$temp_file"
+  chmod 0755 "$temp_file"
+  sh -n "$temp_file"
+  mv -f -- "$temp_file" "$STARTUP_FILE"
+  temp_file=""
+
+  startup_block_matches || die "falha ao gravar bloco gerenciado em $STARTUP_FILE"
+  applied "bloco no startup do IceWM ($STARTUP_FILE)"
+}
+
+remove_startup_block() {
+  if ! startup_block_present; then
+    already_off "bloco no startup do IceWM"
+    return 0
+  fi
+  [[ ! -L "$STARTUP_FILE" ]] || die "recusa alterar startup simbólico: $STARTUP_FILE"
+
+  temp_file="$(mktemp "$(dirname -- "$STARTUP_FILE")/.startup.XXXXXX")"
+  awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { in_managed = 1; next }
+    in_managed {
+      if ($0 == end) in_managed = 0
+      next
+    }
+    { lines[++n] = $0 }
+    END {
+      while (n > 0 && lines[n] == "") n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$STARTUP_FILE" >"$temp_file"
+  chmod --reference="$STARTUP_FILE" "$temp_file"
+  sh -n "$temp_file"
+  mv -f -- "$temp_file" "$STARTUP_FILE"
+  temp_file=""
+  removed "bloco no startup do IceWM ($STARTUP_FILE)"
+}
+
+remove_legacy_custom_bin() {
+  if [[ -f "$LEGACY_TRAY_BIN" ]] && grep -q 'BRIGHTNESS_ARGV_MARKER' "$LEGACY_TRAY_BIN"; then
+    rm -f -- "$LEGACY_TRAY_BIN"
+    removed "binário legado $LEGACY_TRAY_BIN"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Processos em execução (X11)
+# ---------------------------------------------------------------------------
+
+applet_running() {
+  local pat="$1"
+  pgrep -f "$pat" >/dev/null 2>&1
+}
+
+wait_for_applet() {
+  local pat="$1" attempt=1
+  while [[ "$attempt" -le 16 ]]; do
+    applet_running "$pat" && return 0
+    sleep 0.25
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+start_applets() {
+  if [[ "$SKIP_RUNTIME" == 1 || -z "${DISPLAY:-}" ]]; then
+    return 0
+  fi
+
+  local spec bin pkg pat
+  for spec in "${INDICATORS[@]}"; do
+    IFS='|' read -r bin pkg pat <<<"$spec"
+    if applet_running "$pat"; then
+      already "$bin em execução"
+      continue
+    fi
+    nohup "$bin" </dev/null >/dev/null 2>&1 &
+    if wait_for_applet "$pat"; then
+      applied "$bin iniciado"
+    else
+      warn "$bin encerrou imediatamente ao iniciar em DISPLAY=$DISPLAY"
+    fi
+  done
+}
+
+stop_applets() {
+  if [[ "$SKIP_RUNTIME" == 1 ]]; then
+    return 0
+  fi
+
+  local spec bin pkg pat
+  for spec in "${INDICATORS[@]}"; do
+    IFS='|' read -r bin pkg pat <<<"$spec"
+    if applet_running "$pat"; then
+      pkill -f "$pat" || true
+      removed "$bin encerrado"
+    else
+      already_off "$bin"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Subcomandos
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+  local spec bin pkg pat
+
+  for spec in "${INDICATORS[@]}"; do
+    IFS='|' read -r bin pkg pat <<<"$spec"
+    if has_cmd "$bin"; then
+      report ok "binário $bin (pacote $pkg)"
+    else
+      report missing "binário $bin" "ausente no PATH (pacote $pkg)"
+    fi
+  done
+
+  if xfpm_config_matches; then
+    report ok "configuração do xfce4-power-manager"
+  else
+    report missing "configuração do xfce4-power-manager" "ausente ou divergente"
+  fi
+
+  if startup_block_matches; then
+    report ok "bloco no startup do IceWM ($STARTUP_FILE)"
+  else
+    report missing "bloco no startup do IceWM" "ausente ou divergente em $STARTUP_FILE"
+  fi
+
+  if [[ -x "$STARTUP_FILE" ]]; then
+    report ok "startup do IceWM executável ($STARTUP_FILE)"
+  else
+    report missing "startup do IceWM executável" "$STARTUP_FILE não é executável"
+  fi
+
+  if legacy_block_present; then
+    report missing "bloco legado start_tray_applet" "ainda presente em $STARTUP_FILE"
+  else
+    report ok "bloco legado start_tray_applet ausente"
+  fi
+
+  if [[ "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]]; then
+    for spec in "${INDICATORS[@]}"; do
+      IFS='|' read -r bin pkg pat <<<"$spec"
+      if applet_running "$pat"; then
+        report ok "$bin em execução"
+      else
+        report missing "$bin em execução" "processo não encontrado"
+      fi
+    done
+  fi
+
+  return "$STATUS_FAIL"
+}
+
+cmd_enable() {
+  ensure_packages
+  apply_xfpm_config
+  ensure_startup
+  remove_legacy_custom_bin
+  start_applets
+}
+
+cmd_disable() {
+  stop_applets
+  remove_startup_block
+  revert_xfpm_config
+}
+
+main() {
+  local command="${1:-help}"
+  [[ $# -eq 0 ]] || shift
+
+  case "$command" in
+    status) cmd_status ;;
+    enable) cmd_enable ;;
+    disable) cmd_disable ;;
+    help|--help|-h) usage ;;
+    *)
+      usage >&2
+      die "comando inválido: $command"
+      ;;
+  esac
+}
+
+main "$@"
