@@ -14,7 +14,7 @@
 #   help     show this usage text
 #
 # Test overrides:
-#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, XFPM_CONF, STATE_DIR,
+#   TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, XFPM_CONF, STATE_DIR,
 #   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 set -euo pipefail
 
@@ -22,6 +22,9 @@ readonly SCRIPT_NAME="$(basename "$0")"
 readonly TARGET_HOME="${TARGET_HOME:-$HOME}"
 readonly STARTUP_FILE="${ICEWM_STARTUP:-$TARGET_HOME/.icewm/startup}"
 readonly PREFS_FILE="${ICEWM_PREFS:-$TARGET_HOME/.icewm/preferences}"
+readonly TRAY_GTK_DIR="${TRAY_GTK_DIR:-$TARGET_HOME/.config/icewm-tray-gtk}"
+readonly TRAY_GTK_SETTINGS="$TRAY_GTK_DIR/gtk-3.0/settings.ini"
+readonly TRAY_GTK_XFCE_LINK="$TRAY_GTK_DIR/xfce4"
 readonly XFPM_CONF="${XFPM_CONF:-$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml}"
 readonly STATE_DIR="${STATE_DIR:-$TARGET_HOME/.local/state/lubuntu-optimize}"
 readonly STATE_FILE="$STATE_DIR/tray-indicators.state"
@@ -36,12 +39,12 @@ readonly BEGIN_MARKER="# BEGIN icewm tray indicators"
 readonly END_MARKER="# END icewm tray indicators"
 readonly XFPM_CHANNEL="xfce4-power-manager"
 
-# Format: binary|apt_package|pgrep_regex
+# Format: binary;apt_package;pgrep_regex;use_tray_gtk
 readonly -a INDICATORS=(
-  'nm-tray|nm-tray|(^|/)nm-tray( |$)'
-  'pnmixer|pnmixer|(^|/)pnmixer( |$)'
-  'blueman-applet|blueman|(^|/)blueman-applet( |$)'
-  'xfce4-power-manager|xfce4-power-manager|(^|/)xfce4-power-manager( |$)'
+  'nm-tray;nm-tray;(^|/)nm-tray( |$);0'
+  'pnmixer;pnmixer;(^|/)pnmixer( |$);0'
+  'blueman-applet;blueman;(^|/)blueman-applet( |$);1'
+  'xfce4-power-manager;xfce4-power-manager;(^|/)xfce4-power-manager( |$);1'
 )
 
 # Respect /etc/systemd/logind.conf.d/keep-lid.conf (HandleLidSwitch=ignore, IdleAction=ignore).
@@ -58,6 +61,7 @@ readonly -a XFPM_PROPS=(
 
 APT_UPDATED=0
 PREFS_CHANGED=0
+GTK_CONFIG_CHANGED=0
 STATUS_FAIL=0
 temp_file=""
 
@@ -99,7 +103,7 @@ Uso: $SCRIPT_NAME status|enable|disable|help
   help     mostra esta ajuda
 
 Variáveis de ambiente para testes:
-  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, XFPM_CONF, STATE_DIR,
+  TARGET_HOME, ICEWM_STARTUP, ICEWM_PREFS, TRAY_GTK_DIR, XFPM_CONF, STATE_DIR,
   TRAY_INDICATORS_SKIP_RUNTIME, APT_GET_BIN, XFCONF_QUERY_BIN, PYTHON_BIN
 EOF
 }
@@ -132,11 +136,11 @@ ensure_apt_updated_once() {
 }
 
 ensure_packages() {
-  local spec bin pkg pat
+  local spec bin pkg pat use_tray_gtk
   local -a missing_pkgs=() missing_bins=()
 
   for spec in "${INDICATORS[@]}"; do
-    IFS='|' read -r bin pkg pat <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
     if has_cmd "$bin"; then
       already "pacote $pkg ($bin)"
     else
@@ -370,6 +374,57 @@ revert_xfpm_config() {
 }
 
 # ---------------------------------------------------------------------------
+# Tema GTK3 isolado da tray (ícones nítidos na barra clara do IceWM)
+# ---------------------------------------------------------------------------
+
+gen_tray_gtk_settings() {
+  cat <<'EOF'
+# Managed by tray-indicators.sh for crisp icons on IceWM's light taskbar.
+[Settings]
+gtk-theme-name = Adwaita
+gtk-icon-theme-name = Adwaita
+EOF
+}
+
+tray_gtk_config_matches() {
+  [[ -f "$TRAY_GTK_SETTINGS" ]] &&
+    gen_tray_gtk_settings | cmp -s - "$TRAY_GTK_SETTINGS" &&
+    [[ -L "$TRAY_GTK_XFCE_LINK" ]] &&
+    [[ "$(readlink -- "$TRAY_GTK_XFCE_LINK")" == "$TARGET_HOME/.config/xfce4" ]]
+}
+
+ensure_tray_gtk_config() {
+  if tray_gtk_config_matches; then
+    already "tema GTK da tray ($TRAY_GTK_SETTINGS)"
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "$TRAY_GTK_SETTINGS")"
+  temp_file="$(mktemp "${TRAY_GTK_SETTINGS}.tmp.XXXXXX")"
+  gen_tray_gtk_settings >"$temp_file"
+  chmod 0644 "$temp_file"
+  mv -f -- "$temp_file" "$TRAY_GTK_SETTINGS"
+  temp_file=""
+
+  ln -sfn -- "$TARGET_HOME/.config/xfce4" "$TRAY_GTK_XFCE_LINK"
+  tray_gtk_config_matches || die "falha ao validar $TRAY_GTK_SETTINGS"
+  GTK_CONFIG_CHANGED=1
+  applied "tema GTK da tray ($TRAY_GTK_SETTINGS)"
+}
+
+remove_tray_gtk_config() {
+  if [[ ! -d "$TRAY_GTK_DIR" && ! -e "$TRAY_GTK_SETTINGS" && ! -L "$TRAY_GTK_XFCE_LINK" ]]; then
+    already_off "tema GTK da tray"
+    return 0
+  fi
+
+  rm -f -- "$TRAY_GTK_SETTINGS" "$TRAY_GTK_XFCE_LINK"
+  rmdir -- "$TRAY_GTK_DIR/gtk-3.0" 2>/dev/null || true
+  rmdir -- "$TRAY_GTK_DIR" 2>/dev/null || true
+  removed "tema GTK da tray ($TRAY_GTK_DIR)"
+}
+
+# ---------------------------------------------------------------------------
 # Bloco gerenciado no startup do IceWM
 # ---------------------------------------------------------------------------
 
@@ -379,20 +434,25 @@ $BEGIN_MARKER
 start_icewm_tray_indicator() {
   _bin="\$1"
   _pat="\$2"
+  _xdg_cfg="\$3"
   command -v "\$_bin" >/dev/null 2>&1 || return 0
   pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
   _attempt=1
   while [ "\$_attempt" -le 4 ]; do
-    nohup "\$_bin" </dev/null >/dev/null 2>&1 &
+    if [ -n "\$_xdg_cfg" ]; then
+      XDG_CONFIG_HOME="\$_xdg_cfg" nohup "\$_bin" </dev/null >/dev/null 2>&1 &
+    else
+      nohup "\$_bin" </dev/null >/dev/null 2>&1 &
+    fi
     sleep 2
     pgrep -f "\$_pat" >/dev/null 2>&1 && return 0
     _attempt=\$((_attempt + 1))
   done
 }
-start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)'
-start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)'
-start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)'
-start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)'
+start_icewm_tray_indicator 'nm-tray' '(^|/)nm-tray( |\$)' ''
+start_icewm_tray_indicator 'pnmixer' '(^|/)pnmixer( |\$)' ''
+start_icewm_tray_indicator 'blueman-applet' '(^|/)blueman-applet( |\$)' '$TRAY_GTK_DIR'
+start_icewm_tray_indicator 'xfce4-power-manager' '(^|/)xfce4-power-manager( |\$)' '$TRAY_GTK_DIR'
 $END_MARKER
 EOF
 }
@@ -634,21 +694,70 @@ wait_for_applet() {
   return 1
 }
 
+wait_for_applet_exit() {
+  local pat="$1" attempt=1
+  while [[ "$attempt" -le 16 ]]; do
+    applet_running "$pat" || return 0
+    sleep 0.25
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+applet_has_tray_gtk_env() {
+  local pat="$1" pid
+  pid="$(pgrep -f "$pat" | head -n 1 || true)"
+  [[ -n "$pid" && -r "/proc/$pid/environ" ]] || return 1
+  tr '\0' '\n' <"/proc/$pid/environ" | grep -qxF "XDG_CONFIG_HOME=$TRAY_GTK_DIR"
+}
+
+stop_single_applet() {
+  local bin="$1" pat="$2"
+  if [[ "$bin" == "xfce4-power-manager" ]] && has_cmd xfce4-power-manager; then
+    xfce4-power-manager --quit >/dev/null 2>&1 || true
+    wait_for_applet_exit "$pat" || true
+  fi
+  if applet_running "$pat"; then
+    pkill -f "$pat" || true
+    wait_for_applet_exit "$pat" || true
+  fi
+  if [[ "$bin" == "blueman-applet" ]] && applet_running '(^|/)blueman-tray( |$)'; then
+    pkill -f '(^|/)blueman-tray( |$)' || true
+    wait_for_applet_exit '(^|/)blueman-tray( |$)' || true
+  fi
+}
+
 start_applets() {
   if [[ "$SKIP_RUNTIME" == 1 || -z "${DISPLAY:-}" ]]; then
     return 0
   fi
 
-  local spec bin pkg pat
+  local spec bin pkg pat use_tray_gtk restarted
   for spec in "${INDICATORS[@]}"; do
-    IFS='|' read -r bin pkg pat <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    restarted=0
     if applet_running "$pat"; then
-      already "$bin em execução"
-      continue
+      if [[ "$use_tray_gtk" == 1 ]] && { [[ "$GTK_CONFIG_CHANGED" -eq 1 ]] || ! applet_has_tray_gtk_env "$pat"; }; then
+        stop_single_applet "$bin" "$pat"
+        restarted=1
+      else
+        already "$bin em execução"
+        continue
+      fi
     fi
-    nohup "$bin" </dev/null >/dev/null 2>&1 &
+
+    if [[ "$use_tray_gtk" == 1 ]]; then
+      XDG_CONFIG_HOME="$TRAY_GTK_DIR" nohup "$bin" </dev/null >/dev/null 2>&1 &
+    else
+      nohup "$bin" </dev/null >/dev/null 2>&1 &
+    fi
+
     if wait_for_applet "$pat"; then
-      applied "$bin iniciado"
+      if [[ "$restarted" -eq 1 ]]; then
+        applied "$bin reiniciado com tema GTK da tray"
+      else
+        applied "$bin iniciado"
+      fi
     else
       warn "$bin encerrou imediatamente ao iniciar em DISPLAY=$DISPLAY"
     fi
@@ -660,11 +769,11 @@ stop_applets() {
     return 0
   fi
 
-  local spec bin pkg pat
+  local spec bin pkg pat use_tray_gtk
   for spec in "${INDICATORS[@]}"; do
-    IFS='|' read -r bin pkg pat <<<"$spec"
-    if applet_running "$pat"; then
-      pkill -f "$pat" || true
+    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
+    if applet_running "$pat" || { [[ "$bin" == "blueman-applet" ]] && applet_running '(^|/)blueman-tray( |$)'; }; then
+      stop_single_applet "$bin" "$pat"
       removed "$bin encerrado"
     else
       already_off "$bin"
@@ -677,10 +786,10 @@ stop_applets() {
 # ---------------------------------------------------------------------------
 
 cmd_status() {
-  local spec bin pkg pat
+  local spec bin pkg pat use_tray_gtk
 
   for spec in "${INDICATORS[@]}"; do
-    IFS='|' read -r bin pkg pat <<<"$spec"
+    IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
     if has_cmd "$bin"; then
       report ok "binário $bin (pacote $pkg)"
     else
@@ -692,6 +801,12 @@ cmd_status() {
     report ok "configuração do xfce4-power-manager"
   else
     report missing "configuração do xfce4-power-manager" "ausente ou divergente"
+  fi
+
+  if tray_gtk_config_matches; then
+    report ok "tema GTK da tray ($TRAY_GTK_SETTINGS)"
+  else
+    report missing "tema GTK da tray" "ausente ou divergente em $TRAY_GTK_SETTINGS"
   fi
 
   if prefs_block_matches; then
@@ -720,9 +835,13 @@ cmd_status() {
 
   if [[ "$SKIP_RUNTIME" != 1 && -n "${DISPLAY:-}" ]]; then
     for spec in "${INDICATORS[@]}"; do
-      IFS='|' read -r bin pkg pat <<<"$spec"
+      IFS=';' read -r bin pkg pat use_tray_gtk <<<"$spec"
       if applet_running "$pat"; then
-        report ok "$bin em execução"
+        if [[ "$use_tray_gtk" == 1 ]] && ! applet_has_tray_gtk_env "$pat"; then
+          report missing "$bin em execução" "rodando sem XDG_CONFIG_HOME=$TRAY_GTK_DIR"
+        else
+          report ok "$bin em execução"
+        fi
       else
         report missing "$bin em execução" "processo não encontrado"
       fi
@@ -735,6 +854,7 @@ cmd_status() {
 cmd_enable() {
   ensure_packages
   apply_xfpm_config
+  ensure_tray_gtk_config
   ensure_prefs
   ensure_startup
   remove_legacy_custom_bin
@@ -746,6 +866,7 @@ cmd_disable() {
   stop_applets
   remove_startup_block
   remove_prefs_block
+  remove_tray_gtk_config
   revert_xfpm_config
   reload_icewm_if_needed
 }
